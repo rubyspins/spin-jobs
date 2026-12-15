@@ -1,7 +1,7 @@
 # A booking app and its job worker as one binary with two roles, on Road::CLI:
 #
 #   shop book NAME      the app: a booking and its confirmation job, in one transaction
-#   shop jobs work      the worker process; also jobs once|counts|list|show|retry
+#   shop jobs work      the worker process; also jobs once|counts|list|show|retry|dismiss
 #
 #   SHOP_DB=build/shop.sqlite3 ruby -I lib -I "$SPINOFF_LIB" -I "$ROAD_LIB" examples/shop.rb book Ada
 #   $SPINEL_ROOT/bin/spinel --strict-require -I lib -I "$SPINOFF_LIB" -I "$ROAD_LIB" examples/shop.rb -o build/shop

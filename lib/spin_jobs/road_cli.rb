@@ -12,6 +12,7 @@
 #   jobs list STATE     up to 50 jobs in STATE, payloads redacted
 #   jobs show ID        one job, payload redacted
 #   jobs retry ID       make a failed job pending again
+#   jobs dismiss ID NOTE   settle a failed job by hand: done, with NOTE as its last error
 module SpinJobs
   module RoadCLI
     def self.register(cli, connector, registry, clock = SystemClock.new, lease_ms: 60_000, poll_ms: 1000)
@@ -60,6 +61,19 @@ module SpinJobs
           ok = Queue.new(db, clock).retry_failed(id)
           db.close
           puts ok ? "job #{id} is pending" : "job #{id} is not failed"
+          ok ? 0 : 1
+        end
+      end
+      cli.command("jobs dismiss", "Settle a failed job by hand, with a note") do |args|
+        if args.length < 2 || !args[0].match?(/\A\d+\z/)
+          $stderr.puts "usage: jobs dismiss ID NOTE"
+          2
+        else
+          id = args[0].to_i
+          db = connector.connect
+          ok = Queue.new(db, clock).dismiss(id, args[1, args.length - 1].join(" "))
+          db.close
+          puts ok ? "job #{id} is dismissed" : "job #{id} is not failed"
           ok ? 0 : 1
         end
       end

@@ -50,3 +50,8 @@ wait "$worker"
 echo "(worker exit $?)"
 step jobs counts
 step jobs list pending
+SHOP_CLOCK_MS=1800000002000
+step jobs once
+step jobs dismiss 2 checked by hand
+step jobs dismiss 2
+step jobs counts
