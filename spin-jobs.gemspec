@@ -1,0 +1,17 @@
+require_relative "lib/spin_jobs/version"
+
+Gem::Specification.new do |s|
+  s.name = "spin-jobs"
+  s.version = SpinJobs::VERSION
+  s.summary = "Durable background jobs in the app's own SQLite database, for CRuby and Spinel"
+  s.description = "A job queue on spin-off. Enqueue in the app's transaction, run jobs in a " \
+                  "worker process, at least once. Compiles natively with Spinel."
+  s.authors = ["SpinJobs contributors"]
+  s.license = "MIT"
+  s.homepage = "https://github.com/rubyspins/spin-jobs"
+  s.metadata = {"changelog_uri" => "https://github.com/rubyspins/spin-jobs/blob/main/CHANGELOG.md",
+                "source_code_uri" => "https://github.com/rubyspins/spin-jobs"}
+  s.files = Dir["lib/**/*.rb"] + ["spin_jobs.rb", "spin-jobs.rb", "README.md", "LICENSE", "CHANGELOG.md"]
+  s.required_ruby_version = ">= 3.3"
+  s.add_dependency "spin-off", ">= 0.8.1", "< 1"
+end

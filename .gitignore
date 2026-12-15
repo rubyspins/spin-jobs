@@ -1,0 +1,4 @@
+build/
+*.gem
+.bundle/
+Gemfile.lock

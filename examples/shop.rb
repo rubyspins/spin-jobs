@@ -7,8 +7,8 @@
 #   $SPINEL_ROOT/bin/spinel --strict-require -I lib -I "$SPINOFF_LIB" -I "$ROAD_LIB" examples/shop.rb -o build/shop
 #
 # SHOP_CLOCK_MS, when set, fixes the clock (for the transcript check in bin/check).
-require_relative "../lib/spin_jobs"
-require_relative "../lib/spin_jobs/road_cli"
+require "spin_jobs"
+require "spin_jobs/road_cli"
 require "road/cli"
 
 # Opens the shop's database with the settings every connection needs.

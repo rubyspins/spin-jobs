@@ -17,6 +17,7 @@
 # must be idempotent: check whether their effect exists before making it, or pass the
 # job's key to a provider that deduplicates. The README says when each case happens.
 require "spinoff"
+require_relative "spin_jobs/version"
 
 module SpinJobs
   TABLE = "spin_jobs"

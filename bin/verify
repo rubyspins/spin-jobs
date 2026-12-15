@@ -1,0 +1,123 @@
+#!/usr/bin/env ruby
+# The release gate. Runs bin/check, then builds spin-jobs and its dependencies as gems,
+# installs them in an empty GEM_HOME outside any checkout and runs the examples from
+# there on CRuby and as native binaries, comparing the outputs.
+#
+#   SPINEL_ROOT=/path/to/spinel SPINOFF_SRC=/path/to/spinoff [ROAD_SRC=/path/to/spin-road] bin/verify
+#
+# SPINOFF_SRC and ROAD_SRC are checkouts; they are used only to build the .gem files.
+# Without ROAD_SRC the Road::CLI shop example is skipped.
+Encoding.default_external = Encoding::UTF_8
+
+require "fileutils"
+require "open3"
+require "rbconfig"
+require "tmpdir"
+
+ROOT = File.expand_path("..", __dir__)
+
+def die(msg)
+  warn "FAIL: #{msg}"
+  exit 1
+end
+
+def env_dir(name, required: true)
+  value = ENV.fetch(name, "")
+  return nil if value.empty? && !required
+  die "set #{name}" if value.empty?
+  dir = File.expand_path(value)
+  die "#{name} is not a directory: #{dir}" unless File.directory?(dir)
+  dir
+end
+
+def run(cmd, chdir:, env: {}, label: cmd.join(" "))
+  out, err, status = Open3.capture3(env, *cmd, chdir: chdir)
+  return [out, err] if status.success?
+  warn "FAIL [#{label}] (exit #{status.exitstatus})"
+  warn out unless out.empty?
+  warn err unless err.empty?
+  exit 1
+end
+
+def same(label, cruby, native)
+  return puts("PASS #{label}: identical (#{cruby.lines.size} lines)") if cruby == native
+  die "#{label} differs\n--- CRuby\n#{cruby}\n--- native\n#{native}"
+end
+
+spinel_root = env_dir("SPINEL_ROOT")
+spinoff_src = env_dir("SPINOFF_SRC")
+road_src = env_dir("ROAD_SRC", required: false)
+spinel = File.join(spinel_root, "bin", "spinel")
+ENV["LC_ALL"] ||= "en_US.UTF-8"
+
+# 1. The library's own checks, CRuby against native.
+check_env = {"SPINOFF_LIB" => File.join(spinoff_src, "lib")}
+check_env["ROAD_LIB"] = File.join(road_src, "lib") if road_src
+system(check_env, File.join(ROOT, "bin", "check"), chdir: ROOT) || die("bin/check")
+puts "PASS bin/check"
+
+Dir.mktmpdir("spin-jobs-verify-") do |tmp|
+  tmp = File.realpath(tmp)
+  # 2. Build the gems.
+  gems = [[ROOT, "spin-jobs.gemspec"], [spinoff_src, "spinoff.gemspec"]]
+  gems << [road_src, "spin-road.gemspec"] if road_src
+  files = gems.map do |dir, gemspec|
+    out = File.join(tmp, gemspec.sub(".gemspec", ".gem"))
+    run(["gem", "build", gemspec, "-o", out], chdir: dir)
+    out
+  end
+
+  # 3. Install them in an empty GEM_HOME. Only third-party gems (sqlite3) may come from
+  # the system gem directory.
+  home = File.join(tmp, "gems")
+  iso = {"GEM_HOME" => home, "GEM_PATH" => [home, Gem.default_dir].join(File::PATH_SEPARATOR),
+         "RUBYOPT" => nil, "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil}
+  run(["gem", "install", "--local", "--no-document", "--ignore-dependencies", *files], chdir: tmp, env: iso)
+  app = File.join(tmp, "app")
+  FileUtils.mkdir_p(app)
+  locate = 'print %w[spin-jobs spin-off spin-road].filter_map { |n| ' \
+           'Gem::Specification.find_all_by_name(n).first&.full_gem_path }.join("\n")'
+  paths, = run([RbConfig.ruby, "-e", locate], chdir: app, env: iso)
+  paths = paths.split("\n")
+  paths.each { |p| die "#{p} is not under the empty GEM_HOME" unless p.start_with?(home + "/") }
+  version, = run([RbConfig.ruby, "-e", 'require "spin_jobs"; print SpinJobs::VERSION'], chdir: app, env: iso)
+  die "installed #{version}, expected #{File.basename(paths[0])}" unless paths[0].end_with?("spin-jobs-#{version}")
+  puts "PASS installed spin-jobs #{version} and its dependencies in an empty GEM_HOME"
+
+  # 4. Bundler.require and both require spellings load one copy, in either order.
+  File.write(File.join(app, "Gemfile"), "source \"https://rubygems.org\"\ngem \"spin-jobs\", \"= #{version}\"\n")
+  bundler = iso.merge("BUNDLE_GEMFILE" => File.join(app, "Gemfile"), "BUNDLE_PATH__SYSTEM" => "true")
+  run(["bundle", "install", "--local", "--quiet"], chdir: app, env: bundler)
+  [
+    'Bundler.require; SpinJobs::Queue; require "spin_jobs"; require "spin-jobs"',
+    'require "spin_jobs"; require "spin-jobs"; Bundler.require',
+  ].each do |code|
+    _, err = run(["bundle", "exec", "ruby", "-w", "-e", "require 'bundler/setup'; #{code}; " \
+                  "n = $LOADED_FEATURES.grep(%r{/spin_jobs\\.rb\\z}).size; abort(\"loaded \#{n} times\") unless n == 1"],
+                 chdir: app, env: bundler, label: code)
+    die "warnings for #{code}:\n#{err}" if err.match?(/already initialized|previous definition/)
+  end
+  puts "PASS Bundler.require and both require spellings load SpinJobs once"
+
+  # 5. The examples from the installed gems, CRuby against native.
+  includes = paths.flat_map { |p| ["-I", File.join(p, "lib")] }
+  FileUtils.cp(File.join(ROOT, "examples", "plain.rb"), app)
+  ruby_out, = run([RbConfig.ruby, "plain.rb", "plain-ruby.sqlite3"], chdir: app, env: iso)
+  run([spinel, "--strict-require", *includes, "plain.rb", "-o", "plain"], chdir: app, env: iso)
+  native_out, = run(["./plain", "plain-native.sqlite3"], chdir: app, env: iso)
+  same("plain example without Road", ruby_out, native_out)
+
+  if road_src
+    FileUtils.cp(File.join(ROOT, "examples", "shop.rb"), app)
+    FileUtils.cp(File.join(ROOT, "examples", "transcript.sh"), app)
+    %w[ruby native].each { |d| FileUtils.mkdir_p(File.join(app, d)) }
+    ruby_out, = run(["sh", "transcript.sh", "ruby", RbConfig.ruby, "shop.rb"], chdir: app, env: iso)
+    run([spinel, "--strict-require", *includes, "shop.rb", "-o", "shop"], chdir: app, env: iso)
+    native_out, = run(["sh", "transcript.sh", "native", "./shop"], chdir: app, env: iso)
+    die "the shop worker did not stop on SIGTERM" unless ruby_out.include?("(worker exit 0)")
+    same("shop example on Road::CLI", ruby_out, native_out)
+  else
+    puts "SKIP shop example (set ROAD_SRC)"
+  end
+end
+puts "ALL CHECKS PASSED"

@@ -1,0 +1,82 @@
+# test:   check.rb on every supported CRuby.
+# native: bin/verify on arm64 and amd64: bin/check (CRuby against native, byte for byte),
+#         then the built gems installed in an empty GEM_HOME and the examples run from
+#         there on both runtimes. Spinel is the revision Road pins, built once per image.
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+concurrency:
+  group: spin-jobs-ci-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  SPINEL_REV: 2cee0d0120746651d799d2841bee69864037b041
+  SPINOFF_REF: v0.8.4
+  ROAD_REF: v0.7.0
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby: ["3.3", "3.4", "4.0"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+      - run: gem install --no-document sqlite3
+      - run: git clone --depth 1 --branch "$SPINOFF_REF" https://github.com/rubyspins/spinoff.git ../spinoff
+      - run: mkdir -p build && ruby -I lib -I ../spinoff/lib check.rb build/check
+
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    env:
+      LANG: en_US.UTF-8
+      SPINEL_ROOT: ${{ github.workspace }}/../spinel
+      SPINOFF_SRC: ${{ github.workspace }}/../spinoff
+      ROAD_SRC: ${{ github.workspace }}/../spin-road
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libssl-dev
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+      - run: gem install --no-document sqlite3
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SPINEL_ROOT }}
+          key: spinel-${{ matrix.os }}-${{ env.SPINEL_REV }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --filter=blob:none https://github.com/rubyspins/spinel.git "$SPINEL_ROOT"
+          git -C "$SPINEL_ROOT" checkout --detach "$SPINEL_REV"
+          make -C "$SPINEL_ROOT" deps
+          make -C "$SPINEL_ROOT" -j4
+      - name: Check compiler revision
+        run: |
+          test "$(git -C "$SPINEL_ROOT" rev-parse HEAD)" = "$SPINEL_REV"
+          "$SPINEL_ROOT/bin/spinel" --version | grep -F "${SPINEL_REV:0:8}"
+      - run: |
+          git clone --depth 1 --branch "$SPINOFF_REF" https://github.com/rubyspins/spinoff.git "$SPINOFF_SRC"
+          git clone --depth 1 --branch "$ROAD_REF" https://github.com/rubyspins/spin-road.git "$ROAD_SRC"
+      - run: bin/verify
+      - run: git diff --check
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: check-${{ matrix.os }}
+          path: |
+            build/*.txt
+            build/*.log
+            build/*.diff
+          retention-days: 90
