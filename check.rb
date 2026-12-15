@@ -64,6 +64,10 @@ class RejectHandler
   def perform(job) = raise(SpinJobs::Permanent, "address does not exist")
 end
 
+class LeakyHandler
+  def perform(job) = raise(ArgumentError, "failed for ada@example.test")
+end
+
 # Tells the parent it started, then waits for the parent's go-ahead.
 class SlowHandler
   def initialize(started, go)
@@ -145,7 +149,8 @@ def dormant_and_retries
   check "bounded backoff (ms)", delays[0, 3].join(","), "1000,2000,3000"
   info = q.list("failed").first
   check "failed job", "attempts=#{info.attempts}/#{info.max_attempts} error=#{info.last_error}",
-        "attempts=4/4 error=ArgumentError: provider said 503"
+        "attempts=4/4 error=ArgumentError"
+  check "its message, revealed", q.info(info.id, reveal: true).last_error, "ArgumentError: provider said 503"
   check "nothing more to do", worker.work_once, :idle
 
   flaky.succeed!
@@ -341,7 +346,8 @@ def retry_later_and_dismiss
   short.work_once
   check "a shorter wait keeps the backoff", q.info(q.list("pending")[0].id).run_at - clock.now_ms, 1000
   check "dismiss a failed job", [q.dismiss(id, "checked: delivered"), q.info(id).state, q.info(id).last_error].join(","),
-        "true,done,checked: delivered"
+        "true,done,dismissed"
+  check "its note, revealed", q.info(id, reveal: true).last_error, "checked: delivered"
   check "dismiss only a failed job", q.dismiss(id, "again"), false
   db.close
 end
@@ -448,6 +454,19 @@ def busy_database
   holder.close
 end
 
+# A handler's exception message can hold private data: operators see only its class.
+def private_errors
+  db = setup(fresh("private"))
+  q = SpinJobs::Queue.new(db, SpinJobs::ManualClock.new(START))
+  id = q.enqueue("leak", "leaky", "{}", max_attempts: 1)
+  SpinJobs::Worker.new(q, SpinJobs::Registry.new.register("leaky", LeakyHandler.new)).work_once
+  shown = q.list("failed").map(&:to_s).join + q.info(id).to_s + q.info(id).last_error
+  check "list and show hide the message", shown.include?("ada@example.test"), false
+  check "they name the class", q.info(id).to_s.include?("error=ArgumentError payload="), true
+  check "reveal shows it", q.info(id, reveal: true).last_error, "ArgumentError: failed for ada@example.test"
+  db.close
+end
+
 def newer_schema
   path = fresh("newer")
   db = setup(path)
@@ -471,6 +490,7 @@ slow_handler
 restart_and_prune
 retry_later_and_dismiss
 busy_database
+private_errors
 newer_schema
 puts $failures.zero? ? "all checks pass" : "#{$failures} checks failed"
 exit($failures.zero? ? 0 : 1)

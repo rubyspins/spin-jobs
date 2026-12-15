@@ -49,6 +49,7 @@ module SpinJobs
           lease_token TEXT,
           lease_until INTEGER,
           last_error TEXT,
+          last_error_kind TEXT,
           created_at INTEGER NOT NULL,
           updated_at INTEGER NOT NULL
         );
@@ -114,6 +115,10 @@ module SpinJobs
   class Info
     attr_reader :id, :key, :handler, :state, :attempts, :max_attempts, :run_at, :last_error, :payload
 
+    # last_error is the full message only with reveal: a handler's exception message can
+    # hold private data. Otherwise it is the kind: the exception's class, the library's
+    # own message, or "dismissed".
+
     def initialize(row, reveal)
       @id = row[0]
       @key = row[1]
@@ -122,7 +127,7 @@ module SpinJobs
       @attempts = row[4]
       @max_attempts = row[5]
       @run_at = row[6]
-      @last_error = row[7]
+      @last_error = reveal || row[7].nil? ? row[7] : row[9]
       raw = row[8].to_s
       @payload = reveal ? raw : "[redacted #{raw.bytesize} bytes]"
     end
@@ -136,7 +141,7 @@ module SpinJobs
   # Enqueue, claim, finish and retry on one connection. The connection is the caller's:
   # enqueue inside the app's transaction to commit both together.
   class Queue
-    INFO_COLUMNS = "id, key, handler, state, attempts, max_attempts, run_at, last_error, payload"
+    INFO_COLUMNS = "id, key, handler, state, attempts, max_attempts, run_at, last_error, payload, last_error_kind"
 
     attr_reader :clock
 
@@ -173,7 +178,8 @@ module SpinJobs
       @db.transaction(immediate: true) do
         @db.write(
           "UPDATE spin_jobs SET state = 'failed', lease_token = NULL, lease_until = NULL, " \
-          "last_error = 'lease expired after the last attempt', updated_at = ? " \
+          "last_error = 'lease expired after the last attempt', last_error_kind = 'lease expired after the last attempt', " \
+          "updated_at = ? " \
           "WHERE state = 'running' AND lease_until <= ? AND attempts >= max_attempts",
           [now, now]
         )
@@ -200,7 +206,8 @@ module SpinJobs
     # ran out and another worker took the job (or an operator changed it).
     def finish(job)
       @db.write(
-        "UPDATE spin_jobs SET state = 'done', lease_token = NULL, lease_until = NULL, last_error = NULL, updated_at = ? " \
+        "UPDATE spin_jobs SET state = 'done', lease_token = NULL, lease_until = NULL, last_error = NULL, " \
+        "last_error_kind = NULL, updated_at = ? " \
         "WHERE id = ? AND state = 'running' AND lease_token = ?",
         [@clock.now_ms, job.id, job.token]
       ) == 1
@@ -210,7 +217,9 @@ module SpinJobs
     # max_attempts (or at once when permanent). False when the claim is stale. Returns the
     # state written otherwise.
     # delay_ms: wait at least this long (a provider's retry-after), when longer than the backoff.
-    def record_failure(job, message, permanent: false, delay_ms: 0)
+    # kind: what operators see without reveal, such as the exception's class. Leave it nil
+    # when message may hold private data and there is nothing safer to show.
+    def record_failure(job, message, permanent: false, delay_ms: 0, kind: nil)
       now = @clock.now_ms
       attempts = @db.single_value("SELECT attempts FROM spin_jobs WHERE id = ? AND state = 'running' AND lease_token = ?",
                                   [job.id, job.token])
@@ -222,9 +231,9 @@ module SpinJobs
       wait = delay_ms if delay_ms > wait
       due = final ? now : now + wait
       changed = @db.write(
-        "UPDATE spin_jobs SET state = ?, run_at = ?, lease_token = NULL, lease_until = NULL, last_error = ?, updated_at = ? " \
-        "WHERE id = ? AND state = 'running' AND lease_token = ?",
-        [state, due, message, now, job.id, job.token]
+        "UPDATE spin_jobs SET state = ?, run_at = ?, lease_token = NULL, lease_until = NULL, last_error = ?, " \
+        "last_error_kind = ?, updated_at = ? WHERE id = ? AND state = 'running' AND lease_token = ?",
+        [state, due, message, kind.nil? ? "[hidden]" : kind, now, job.id, job.token]
       )
       changed == 1 ? state : false
     end
@@ -234,7 +243,8 @@ module SpinJobs
     def retry_failed(id)
       now = @clock.now_ms
       @db.write(
-        "UPDATE spin_jobs SET state = 'pending', attempts = 0, run_at = ?, last_error = NULL, updated_at = ? " \
+        "UPDATE spin_jobs SET state = 'pending', attempts = 0, run_at = ?, last_error = NULL, last_error_kind = NULL, " \
+        "updated_at = ? " \
         "WHERE id = ? AND state = 'failed'",
         [now, now, id]
       ) == 1
@@ -245,7 +255,8 @@ module SpinJobs
     # the job is not failed.
     def dismiss(id, note)
       @db.write(
-        "UPDATE spin_jobs SET state = 'done', last_error = ?, updated_at = ? WHERE id = ? AND state = 'failed'",
+        "UPDATE spin_jobs SET state = 'done', last_error = ?, last_error_kind = 'dismissed', updated_at = ? " \
+        "WHERE id = ? AND state = 'failed'",
         [note, @clock.now_ms, id]
       ) == 1
     end
@@ -348,15 +359,18 @@ module SpinJobs
       end
       return :idle if job.nil?
       handler = @registry[job.handler]
-      return settle_failure(job, "no handler registered for #{job.handler}", false, 0) if handler.nil?
+      if handler.nil?
+        message = "no handler registered for #{job.handler}"
+        return settle_failure(job, message, message, false, 0)
+      end
       begin
         handler.perform(job)
       rescue Permanent => e
-        return settle_failure(job, "#{e.class.name}: #{e.message}", true, 0)
+        return settle_failure(job, "#{e.class.name}: #{e.message}", e.class.name, true, 0)
       rescue RetryLater => e
-        return settle_failure(job, "#{e.class.name}: #{e.message}", false, e.delay_ms)
+        return settle_failure(job, "#{e.class.name}: #{e.message}", e.class.name, false, e.delay_ms)
       rescue StandardError => e
-        return settle_failure(job, "#{e.class.name}: #{e.message}", false, 0)
+        return settle_failure(job, "#{e.class.name}: #{e.message}", e.class.name, false, 0)
       end
       finished = settle { @queue.finish(job) }
       return :unrecorded if finished.nil?
@@ -383,8 +397,8 @@ module SpinJobs
 
     private
 
-    def settle_failure(job, message, permanent, delay_ms)
-      state = settle { @queue.record_failure(job, message, permanent: permanent, delay_ms: delay_ms) }
+    def settle_failure(job, message, kind, permanent, delay_ms)
+      state = settle { @queue.record_failure(job, message, permanent: permanent, delay_ms: delay_ms, kind: kind) }
       return :unrecorded if state.nil?
       return :stale if state == false
       state == FAILED ? :failed : :retry
