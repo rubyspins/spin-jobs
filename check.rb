@@ -225,6 +225,39 @@ def claim_and_die(path, writer)
   exit!(3) # no finish, no close
 end
 
+# SIGKILL hits a worker in the middle of a handler: the booking stays, the job runs again.
+def killed_mid_handler
+  path = fresh("killed")
+  db = setup(path)
+  clock = SpinJobs::ManualClock.new(START)
+  q = SpinJobs::Queue.new(db, clock)
+  db.transaction do
+    db.write("INSERT INTO bookings (guest) VALUES (?)", ["Ada"])
+    q.enqueue("booking-1-confirm", "slow", "1")
+  end
+  db.close
+  started_r, started_w = IO.pipe
+  go_r, go_w = IO.pipe
+  pid = fork { run_slow(path, started_w, go_r) }
+  started_w.close
+  go_r.close
+  started = started_r.read(1)
+  Process.kill("KILL", pid)
+  Process.wait(pid)
+  go_w.close
+  started_r.close
+  check "worker killed in its handler", "started=#{started == "s"} signal=#{$?.termsig}", "started=true signal=9"
+  db = connect(path)
+  q = SpinJobs::Queue.new(db, clock)
+  check "the booking is intact", db.single_value("SELECT guest FROM bookings", []), "Ada"
+  check "the job waits for its lease", q.claim(60_000).inspect, "nil"
+  clock.advance(60_000)
+  registry = SpinJobs::Registry.new.register("slow", LogHandler.new(db, "after"))
+  check "then runs again", SpinJobs::Worker.new(q, registry).work_once, :done
+  check "on its second attempt", q.info(1).attempts, 2
+  db.close
+end
+
 # Two worker processes take 40 jobs from one WAL database at the same time.
 def competing_workers
   path = fresh("compete")
@@ -485,6 +518,7 @@ schema_and_enqueue
 dormant_and_retries
 stale_tokens
 process_exit
+killed_mid_handler
 competing_workers
 slow_handler
 restart_and_prune
