@@ -320,31 +320,47 @@ module SpinJobs
   # Takes jobs from a queue and runs their handlers, one at a time.
   class Worker
 
-    def initialize(queue, registry, lease_ms: 60_000, poll_ms: 1000)
+    # settle_ms: how long to keep retrying the write that records a job's result while
+    # the database is busy. The handler has already run then, so it is never run again
+    # in place; past settle_ms (time between retries, each retry also waits the
+    # connection's busy_timeout) the job is left to its lease.
+    def initialize(queue, registry, lease_ms: 60_000, poll_ms: 1000, settle_ms: 30_000)
       @queue = queue
       @registry = registry
       @lease_ms = lease_ms
       @poll_ms = poll_ms
+      @settle_ms = settle_ms
       @stopping = false
     end
 
-    # Claims and runs one job. Returns :idle (nothing due), :done, :retry, :failed, or
-    # :stale (the claim was lost before it finished; the result was not recorded).
+    # Claims and runs one job. Returns
+    #   :idle        nothing due
+    #   :busy        the database was locked, nothing claimed; poll again
+    #   :done, :retry, :failed
+    #   :stale       the claim was lost before it finished; the result was not recorded
+    #   :unrecorded  the database stayed busy for settle_ms after the handler ran; the job
+    #                stays running and is claimed again when its lease expires
     def work_once
-      job = @queue.claim(@lease_ms)
+      job = begin
+        @queue.claim(@lease_ms)
+      rescue Spinoff::DatabaseBusy
+        return :busy
+      end
       return :idle if job.nil?
       handler = @registry[job.handler]
-      return outcome(@queue.record_failure(job, "no handler registered for #{job.handler}")) if handler.nil?
+      return settle_failure(job, "no handler registered for #{job.handler}", false, 0) if handler.nil?
       begin
         handler.perform(job)
       rescue Permanent => e
-        return outcome(@queue.record_failure(job, "#{e.class.name}: #{e.message}", permanent: true))
+        return settle_failure(job, "#{e.class.name}: #{e.message}", true, 0)
       rescue RetryLater => e
-        return outcome(@queue.record_failure(job, "#{e.class.name}: #{e.message}", delay_ms: e.delay_ms))
+        return settle_failure(job, "#{e.class.name}: #{e.message}", false, e.delay_ms)
       rescue StandardError => e
-        return outcome(@queue.record_failure(job, "#{e.class.name}: #{e.message}"))
+        return settle_failure(job, "#{e.class.name}: #{e.message}", false, 0)
       end
-      @queue.finish(job) ? :done : :stale
+      finished = settle { @queue.finish(job) }
+      return :unrecorded if finished.nil?
+      finished ? :done : :stale
     end
 
     # Works until stop (or SIGTERM, if trap_term), sleeping poll_ms when nothing is due.
@@ -352,7 +368,8 @@ module SpinJobs
     def run(trap_term: true)
       Signal.trap("TERM") { @stopping = true } if trap_term
       until @stopping
-        next unless work_once == :idle
+        result = work_once
+        next unless result == :idle || result == :busy
         slept = 0
         while slept < @poll_ms && !@stopping
           sleep 0.05
@@ -366,9 +383,26 @@ module SpinJobs
 
     private
 
-    def outcome(state)
+    def settle_failure(job, message, permanent, delay_ms)
+      state = settle { @queue.record_failure(job, message, permanent: permanent, delay_ms: delay_ms) }
+      return :unrecorded if state.nil?
       return :stale if state == false
       state == FAILED ? :failed : :retry
+    end
+
+    # Runs the block until it gets past a busy database, for at most settle_ms. Returns
+    # its result, or nil when the database stayed busy.
+    def settle
+      waited = 0
+      loop do
+        begin
+          return yield
+        rescue Spinoff::DatabaseBusy
+          return nil if waited >= @settle_ms
+          sleep 0.05
+          waited += 50
+        end
+      end
     end
   end
 end

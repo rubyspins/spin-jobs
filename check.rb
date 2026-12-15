@@ -346,6 +346,108 @@ def retry_later_and_dismiss
   db.close
 end
 
+# Another connection holds the write lock for the first two claims, then commits.
+class LockedClaims < SpinJobs::Queue
+  attr_reader :claims
+
+  def initialize(db, clock, holder)
+    super(db, clock)
+    @holder = holder
+    @claims = 0
+  end
+
+  def claim(lease_ms)
+    @claims += 1
+    @holder.run("COMMIT") if @claims == 3
+    super
+  end
+end
+
+# Another connection holds the write lock while the worker settles a job: for the first
+# release_after attempts (never, when nil), then commits.
+class LockedFinish < SpinJobs::Queue
+  attr_reader :finishes
+
+  def initialize(db, clock, holder, release_after)
+    super(db, clock)
+    @holder = holder
+    @release_after = release_after
+    @finishes = 0
+  end
+
+  def finish(job)
+    @finishes += 1
+    @holder.run("BEGIN IMMEDIATE") if @finishes == 1
+    begin
+      super
+    ensure
+      @holder.run("COMMIT") if @finishes == @release_after
+    end
+  end
+end
+
+class CountHandler
+  attr_reader :runs
+  attr_accessor :worker
+
+  def initialize = @runs = 0
+
+  def perform(job)
+    @runs += 1
+    @worker.stop unless @worker.nil?
+  end
+end
+
+def busy_database
+  path = fresh("busy")
+  setup(path).close
+  clock = SpinJobs::ManualClock.new(START)
+  holder = connect(path)
+  db = Spinoff.sqlite(path, journal_mode: "wal", busy_timeout: 20)
+  SpinJobs::Queue.new(db, clock).enqueue("b1", "count", "{}")
+
+  holder.run("BEGIN IMMEDIATE")
+  handler = CountHandler.new
+  q = LockedClaims.new(db, clock, holder)
+  worker = SpinJobs::Worker.new(q, SpinJobs::Registry.new.register("count", handler), poll_ms: 1)
+  handler.worker = worker
+  outcome = begin
+    worker.work_once
+  rescue Spinoff::DatabaseBusy
+    "raised"
+  end
+  check "a busy claim is reported, not raised", outcome, :busy
+  result = begin
+    worker.run(trap_term: false)
+    "kept polling"
+  rescue Spinoff::DatabaseBusy
+    "stopped by DatabaseBusy"
+  end
+  check "run outlives a busy database", "#{result} claims=#{q.claims} runs=#{handler.runs}", "kept polling claims=3 runs=1"
+
+  handler = CountHandler.new
+  registry = SpinJobs::Registry.new.register("count", handler)
+  SpinJobs::Queue.new(db, clock).enqueue("b2", "count", "{}")
+  q = LockedFinish.new(db, clock, holder, 1)
+  outcome = begin
+    SpinJobs::Worker.new(q, registry, settle_ms: 2000).work_once
+  rescue Spinoff::DatabaseBusy
+    "raised"
+  end
+  check "a busy finish is retried, the handler runs once", "#{outcome} finishes=#{q.finishes} runs=#{handler.runs}",
+        "done finishes=2 runs=1"
+
+  SpinJobs::Queue.new(db, clock).enqueue("b3", "count", "{}")
+  q = LockedFinish.new(db, clock, holder, nil)
+  outcome = SpinJobs::Worker.new(q, registry, settle_ms: 100).work_once
+  holder.run("COMMIT")
+  state = SpinJobs::Queue.new(db, clock).info(db.single_value("SELECT id FROM spin_jobs WHERE key = 'b3'", [])).state
+  check "a finish busy past settle_ms is left to the lease", "#{outcome} #{state} runs=#{handler.runs}",
+        "unrecorded running runs=2"
+  db.close
+  holder.close
+end
+
 def newer_schema
   path = fresh("newer")
   db = setup(path)
@@ -368,6 +470,7 @@ competing_workers
 slow_handler
 restart_and_prune
 retry_later_and_dismiss
+busy_database
 newer_schema
 puts $failures.zero? ? "all checks pass" : "#{$failures} checks failed"
 exit($failures.zero? ? 0 : 1)
