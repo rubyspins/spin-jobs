@@ -1,0 +1,373 @@
+# SpinJobs: durable jobs in the app's own SQLite database, through spin-off (>= 0.8).
+# Runs on CRuby and as a Spinel native binary.
+#
+#   SpinJobs.install(db)                        # once, e.g. from a migration
+#   jobs = SpinJobs::Queue.new(db)
+#   db.transaction do
+#     db[:bookings].insert(...)
+#     jobs.enqueue("booking-42-confirm", "confirm", payload, version: 1)
+#   end                                         # a rollback leaves neither
+#
+#   registry = SpinJobs::Registry.new
+#   registry.register("confirm", ConfirmHandler.new)   # handler.perform(job) -> anything
+#   SpinJobs::Worker.new(SpinJobs::Queue.new(worker_db), registry).run   # another process
+#
+# Delivery is at least once. A handler can run again after it did its work: a crash or
+# a lease that ran out before finish, a lost race to a stale-lease recovery. Handlers
+# must be idempotent: check whether their effect exists before making it, or pass the
+# job's key to a provider that deduplicates. The README says when each case happens.
+require "spinoff"
+
+module SpinJobs
+  TABLE = "spin_jobs"
+  # This library's own schema version, kept in spin_jobs_schema; the host's schema_info
+  # sequence is not touched.
+  SCHEMA_VERSION = 1
+
+  PENDING = "pending"
+  RUNNING = "running"
+  DONE = "done"
+  FAILED = "failed"
+
+  # Creates the tables when missing; safe to run on every boot or from a migration.
+  # Raises when the database holds a newer SpinJobs schema than this code knows.
+  def self.install(db)
+    db.transaction(immediate: true) do
+      db.run(<<~SQL)
+        CREATE TABLE IF NOT EXISTS spin_jobs_schema (version INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS spin_jobs (
+          id INTEGER PRIMARY KEY,
+          key TEXT NOT NULL UNIQUE,
+          handler TEXT NOT NULL,
+          payload TEXT NOT NULL,
+          payload_version INTEGER NOT NULL,
+          state TEXT NOT NULL CHECK (state IN ('pending', 'running', 'done', 'failed')),
+          run_at INTEGER NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL,
+          lease_token TEXT,
+          lease_until INTEGER,
+          last_error TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS spin_jobs_due ON spin_jobs (state, run_at, id);
+      SQL
+      version = db.single_value("SELECT max(version) FROM spin_jobs_schema", [])
+      if version.nil?
+        db.write("INSERT INTO spin_jobs_schema (version) VALUES (?)", [SCHEMA_VERSION])
+      elsif version > SCHEMA_VERSION
+        raise Error, "spin_jobs schema #{version} is newer than this SpinJobs (#{SCHEMA_VERSION})"
+      end
+    end
+    nil
+  end
+
+  class Error < StandardError; end
+
+  # Wall-clock milliseconds. Tests pass a ManualClock instead.
+  class SystemClock
+    def now_ms = Process.clock_gettime(Process::CLOCK_REALTIME, :millisecond)
+  end
+
+  # A clock that moves only when told to.
+  class ManualClock
+    def initialize(now_ms) = @now = now_ms
+    def now_ms = @now
+    def advance(ms) = @now += ms
+  end
+
+  # Retry delays: base * 2^(attempt - 1), capped. Deterministic, so tests can step the clock.
+  class Backoff
+    def initialize(base_ms = 1000, cap_ms = 300_000)
+      @base = base_ms
+      @cap = cap_ms
+    end
+
+    def delay_ms(attempt)
+      delay = @base
+      (attempt - 1).times do
+        delay *= 2
+        break if delay >= @cap
+      end
+      delay < @cap ? delay : @cap
+    end
+  end
+
+  # One claimed job, as a handler sees it. token proves the claim when finishing.
+  class Job
+    attr_reader :id, :key, :handler, :payload, :version, :attempt, :token
+
+    def initialize(id, key, handler, payload, version, attempt, token)
+      @id = id
+      @key = key
+      @handler = handler
+      @payload = payload
+      @version = version
+      @attempt = attempt
+      @token = token
+    end
+  end
+
+  # A job as an operator sees it. The payload is redacted unless asked for.
+  class Info
+    attr_reader :id, :key, :handler, :state, :attempts, :max_attempts, :run_at, :last_error, :payload
+
+    def initialize(row, reveal)
+      @id = row[0]
+      @key = row[1]
+      @handler = row[2]
+      @state = row[3]
+      @attempts = row[4]
+      @max_attempts = row[5]
+      @run_at = row[6]
+      @last_error = row[7]
+      raw = row[8].to_s
+      @payload = reveal ? raw : "[redacted #{raw.bytesize} bytes]"
+    end
+
+    def to_s
+      "##{@id} #{@key} #{@handler} #{@state} attempts=#{@attempts}/#{@max_attempts} " \
+        "run_at=#{@run_at} error=#{@last_error.nil? ? "-" : @last_error} payload=#{@payload}"
+    end
+  end
+
+  # Enqueue, claim, finish and retry on one connection. The connection is the caller's:
+  # enqueue inside the app's transaction to commit both together.
+  class Queue
+    INFO_COLUMNS = "id, key, handler, state, attempts, max_attempts, run_at, last_error, payload"
+
+    attr_reader :clock
+
+    def initialize(db, clock = SystemClock.new, backoff = Backoff.new)
+      @db = db
+      @clock = clock
+      @backoff = backoff
+      @serial = 0
+    end
+
+    # Adds a job unless one with key exists. Returns its id, or nil for a duplicate key.
+    # run_at_ms: when it becomes due (default: now). Inside a caller's transaction it
+    # commits or rolls back with it.
+    def enqueue(key, handler, payload, version: 1, run_at_ms: nil, max_attempts: 5)
+      raise ArgumentError, "max_attempts must be at least 1" if max_attempts < 1
+      now = @clock.now_ms
+      due = run_at_ms.nil? ? now : run_at_ms
+      changed = @db.write(
+        "INSERT INTO spin_jobs (key, handler, payload, payload_version, state, run_at, max_attempts, created_at, updated_at) " \
+        "VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?) ON CONFLICT (key) DO NOTHING",
+        [key, handler, payload, version, due, max_attempts, now, now]
+      )
+      changed == 1 ? @db.last_insert_id : nil
+    end
+
+    # Claims the next due job in one short IMMEDIATE transaction and returns it, or nil.
+    # Due means pending with run_at passed, or running with an expired lease (its worker
+    # died or overran). A stale job that has used all its attempts is failed instead.
+    # The handler runs after this returns, outside any transaction.
+    def claim(lease_ms)
+      now = @clock.now_ms
+      token = next_token(now)
+      job = nil
+      @db.transaction(immediate: true) do
+        @db.write(
+          "UPDATE spin_jobs SET state = 'failed', lease_token = NULL, lease_until = NULL, " \
+          "last_error = 'lease expired after the last attempt', updated_at = ? " \
+          "WHERE state = 'running' AND lease_until <= ? AND attempts >= max_attempts",
+          [now, now]
+        )
+        id = @db.single_value(
+          "SELECT id FROM spin_jobs WHERE (state = 'pending' AND run_at <= ?) OR (state = 'running' AND lease_until <= ?) " \
+          "ORDER BY run_at, id LIMIT 1",
+          [now, now]
+        )
+        unless id.nil?
+          @db.write(
+            "UPDATE spin_jobs SET state = 'running', attempts = attempts + 1, lease_token = ?, lease_until = ?, updated_at = ? " \
+            "WHERE id = ?",
+            [token, now + lease_ms, now, id]
+          )
+          @db.each_values("SELECT id, key, handler, payload, payload_version, attempts FROM spin_jobs WHERE id = ?", [id]) do |r|
+            job = Job.new(r[0], r[1], r[2], r[3], r[4], r[5], token)
+          end
+        end
+      end
+      job
+    end
+
+    # Marks a claimed job done. False when the claim is no longer this one's: its lease
+    # ran out and another worker took the job (or an operator changed it).
+    def finish(job)
+      @db.write(
+        "UPDATE spin_jobs SET state = 'done', lease_token = NULL, lease_until = NULL, last_error = NULL, updated_at = ? " \
+        "WHERE id = ? AND state = 'running' AND lease_token = ?",
+        [@clock.now_ms, job.id, job.token]
+      ) == 1
+    end
+
+    # Records a failed attempt: due again after the backoff delay, or failed for good after
+    # max_attempts (or at once when permanent). False when the claim is stale. Returns the
+    # state written otherwise.
+    # delay_ms: wait at least this long (a provider's retry-after), when longer than the backoff.
+    def record_failure(job, message, permanent: false, delay_ms: 0)
+      now = @clock.now_ms
+      attempts = @db.single_value("SELECT attempts FROM spin_jobs WHERE id = ? AND state = 'running' AND lease_token = ?",
+                                  [job.id, job.token])
+      return false if attempts.nil?
+      max = @db.single_value("SELECT max_attempts FROM spin_jobs WHERE id = ?", [job.id])
+      final = permanent || attempts >= max
+      state = final ? FAILED : PENDING
+      wait = @backoff.delay_ms(attempts)
+      wait = delay_ms if delay_ms > wait
+      due = final ? now : now + wait
+      changed = @db.write(
+        "UPDATE spin_jobs SET state = ?, run_at = ?, lease_token = NULL, lease_until = NULL, last_error = ?, updated_at = ? " \
+        "WHERE id = ? AND state = 'running' AND lease_token = ?",
+        [state, due, message, now, job.id, job.token]
+      )
+      changed == 1 ? state : false
+    end
+
+    # An operator's retry of a failed job by id: pending now, with its attempts reset.
+    # False when the job is not failed.
+    def retry_failed(id)
+      now = @clock.now_ms
+      @db.write(
+        "UPDATE spin_jobs SET state = 'pending', attempts = 0, run_at = ?, last_error = NULL, updated_at = ? " \
+        "WHERE id = ? AND state = 'failed'",
+        [now, now, id]
+      ) == 1
+    end
+
+    # An operator's decision that a failed job needs nothing more (its effect was checked
+    # and happened, or is no longer wanted): done, with note as its last_error. False when
+    # the job is not failed.
+    def dismiss(id, note)
+      @db.write(
+        "UPDATE spin_jobs SET state = 'done', last_error = ?, updated_at = ? WHERE id = ? AND state = 'failed'",
+        [note, @clock.now_ms, id]
+      ) == 1
+    end
+
+    # One job for an operator, or nil.
+    def info(id, reveal: false)
+      found = nil
+      @db.each_values("SELECT #{INFO_COLUMNS} FROM spin_jobs WHERE id = ?", [id]) { |r| found = Info.new(r, reveal) }
+      found
+    end
+
+    # Jobs in state, oldest due first, at most limit.
+    def list(state, limit = 50, reveal: false)
+      found = []
+      @db.each_values("SELECT #{INFO_COLUMNS} FROM spin_jobs WHERE state = ? ORDER BY run_at, id LIMIT ?",
+                      [state, limit]) { |r| found << Info.new(r, reveal) }
+      found
+    end
+
+    # Job counts by state, every state listed.
+    def counts
+      result = {PENDING => 0, RUNNING => 0, DONE => 0, FAILED => 0}
+      @db.each_values("SELECT state, count(*) FROM spin_jobs GROUP BY state", []) { |r| result[r[0]] = r[1] }
+      result
+    end
+
+    # Deletes done jobs last changed before the cutoff; returns how many.
+    def prune_done(older_than_ms)
+      @db.write("DELETE FROM spin_jobs WHERE state = 'done' AND updated_at < ?", [@clock.now_ms - older_than_ms])
+    end
+
+    private
+
+    # Unique enough across processes and claims: pid, time, a per-queue counter, randomness.
+    def next_token(now)
+      @serial += 1
+      "#{Process.pid}-#{now}-#{@serial}-#{rand(1_000_000_000)}"
+    end
+  end
+
+  # Handlers by name. Names are plain strings stored with the job; the worker never turns
+  # one into a constant, so a native binary links only the handlers registered here.
+  class Registry
+    def initialize = @handlers = {}
+
+    # handler: any object with perform(job). Raise to fail the attempt; raise
+    # SpinJobs::Permanent to fail the job without further attempts.
+    def register(name, handler)
+      raise ArgumentError, "handler #{name} is already registered" if @handlers.key?(name)
+      @handlers[name] = handler
+      self
+    end
+
+    def [](name) = @handlers[name]
+    def names = @handlers.keys.sort
+  end
+
+  # Raised by a handler for a failure that retrying cannot fix.
+  class Permanent < StandardError; end
+
+  # Raised by a handler for a failure worth retrying no sooner than delay_ms from now
+  # (a provider's retry-after); the normal backoff applies when it is longer.
+  class RetryLater < StandardError
+    attr_reader :delay_ms
+
+    def initialize(message, delay_ms)
+      super(message)
+      @delay_ms = delay_ms
+    end
+  end
+
+  # Takes jobs from a queue and runs their handlers, one at a time.
+  class Worker
+
+    def initialize(queue, registry, lease_ms: 60_000, poll_ms: 1000)
+      @queue = queue
+      @registry = registry
+      @lease_ms = lease_ms
+      @poll_ms = poll_ms
+      @stopping = false
+    end
+
+    # Claims and runs one job. Returns :idle (nothing due), :done, :retry, :failed, or
+    # :stale (the claim was lost before it finished; the result was not recorded).
+    def work_once
+      job = @queue.claim(@lease_ms)
+      return :idle if job.nil?
+      handler = @registry[job.handler]
+      return outcome(@queue.record_failure(job, "no handler registered for #{job.handler}")) if handler.nil?
+      begin
+        handler.perform(job)
+      rescue Permanent => e
+        return outcome(@queue.record_failure(job, "#{e.class.name}: #{e.message}", permanent: true))
+      rescue RetryLater => e
+        return outcome(@queue.record_failure(job, "#{e.class.name}: #{e.message}", delay_ms: e.delay_ms))
+      rescue StandardError => e
+        return outcome(@queue.record_failure(job, "#{e.class.name}: #{e.message}"))
+      end
+      @queue.finish(job) ? :done : :stale
+    end
+
+    # Works until stop (or SIGTERM, if trap_term), sleeping poll_ms when nothing is due.
+    # A job already running when asked to stop finishes first.
+    def run(trap_term: true)
+      Signal.trap("TERM") { @stopping = true } if trap_term
+      until @stopping
+        next unless work_once == :idle
+        slept = 0
+        while slept < @poll_ms && !@stopping
+          sleep 0.05
+          slept += 50
+        end
+      end
+      nil
+    end
+
+    def stop = @stopping = true
+
+    private
+
+    def outcome(state)
+      return :stale if state == false
+      state == FAILED ? :failed : :retry
+    end
+  end
+end

@@ -1,0 +1,65 @@
+#!/bin/sh
+# Runs check.rb on CRuby, compiles the same file with Spinel, runs the binary and diffs
+# the two outputs. Each run must also pass its own assertions.
+#
+#   SPINEL_ROOT=/path/to/spinel SPINOFF_LIB=/path/to/spinoff/lib bin/check
+#
+# SPINOFF_LIB is the lib directory of a spin-off checkout at v0.8.1 or later. With
+# ROAD_LIB (Road 0.4.3 or later) it also runs the shop example (examples/shop.rb, its
+# jobs commands on Road::CLI) through examples/transcript.sh on both runtimes.
+set -eu
+cd "$(dirname "$0")/.."
+: "${SPINEL_ROOT:?set SPINEL_ROOT to a built Spinel checkout}"
+: "${SPINOFF_LIB:?set SPINOFF_LIB to the lib directory of spin-off v0.8.1 or later}"
+export LANG="${LANG:-en_US.UTF-8}"
+mkdir -p build
+
+echo "spinel $("$SPINEL_ROOT/bin/spinel" --version) at $(git -C "$SPINEL_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+echo "spin-off $(ruby -I "$SPINOFF_LIB" -e 'require "spinoff/version"; print Spinoff::VERSION'), $(ruby -v)"
+
+status=0
+ruby -I "$SPINOFF_LIB" check.rb build/data-ruby > build/check-ruby.txt 2>&1 || status=1
+echo "ruby:   $(tail -n 1 build/check-ruby.txt)"
+
+if "$SPINEL_ROOT/bin/spinel" --strict-require -I lib -I "$SPINOFF_LIB" check.rb -o build/check-native \
+     > build/check-native.build.log 2>&1; then
+  grep -i 'refus' build/check-native.build.log || echo "build:  no refusals"
+  build/check-native build/data-native > build/check-native.txt 2>&1 || status=1
+  echo "native: $(tail -n 1 build/check-native.txt)"
+  if diff build/check-ruby.txt build/check-native.txt > build/check.diff; then
+    lines=$(wc -l < build/check-ruby.txt)
+    echo "parity: outputs identical ($((lines + 0)) lines)"
+  else
+    echo "parity: outputs differ (build/check.diff)"
+    status=1
+  fi
+else
+  echo "build:  failed (build/check-native.build.log)"
+  tail -n 5 build/check-native.build.log
+  status=1
+fi
+
+if [ -n "${ROAD_LIB:-}" ]; then
+  mkdir -p build/shop-ruby build/shop-native
+  examples/transcript.sh build/shop-ruby ruby -I lib -I "$SPINOFF_LIB" -I "$ROAD_LIB" examples/shop.rb \
+    > build/shop-ruby.txt 2>&1
+  if "$SPINEL_ROOT/bin/spinel" --strict-require -I lib -I "$SPINOFF_LIB" -I "$ROAD_LIB" examples/shop.rb \
+       -o build/shop > build/shop.build.log 2>&1; then
+    grep -i 'refus' build/shop.build.log || echo "shop:   built, no refusals"
+    examples/transcript.sh build/shop-native build/shop > build/shop-native.txt 2>&1
+    if diff build/shop-ruby.txt build/shop-native.txt > build/shop.diff && grep -q '(worker exit 0)' build/shop-ruby.txt; then
+      lines=$(wc -l < build/shop-ruby.txt)
+      echo "shop:   transcripts identical ($((lines + 0)) lines), worker stopped on SIGTERM"
+    else
+      echo "shop:   transcripts differ or the worker did not stop (build/shop.diff)"
+      status=1
+    fi
+  else
+    echo "shop:   build failed (build/shop.build.log)"
+    tail -n 5 build/shop.build.log
+    status=1
+  fi
+else
+  echo "shop:   skipped (set ROAD_LIB to run the Road::CLI example)"
+fi
+exit $status

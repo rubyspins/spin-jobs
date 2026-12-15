@@ -1,0 +1,373 @@
+# Deterministic checks for SpinJobs, the same on CRuby and as a native binary
+# (bin/check compares the two). A manual clock drives time; processes are ordered with
+# pipes, never with sleeps guessed long enough. Every expected value is asserted here,
+# so a wrong result fails on its own runtime too.
+#
+#   ruby -I "$SPINOFF_LIB" check.rb build/check-ruby
+require_relative "lib/spin_jobs"
+
+$failures = 0
+
+def check(label, actual, expected)
+  ok = actual == expected
+  $failures += 1 unless ok
+  puts "#{ok ? "ok  " : "FAIL"} #{label}: #{actual}#{ok ? "" : " (expected #{expected})"}"
+end
+
+DIR = ARGV.length > 0 ? ARGV[0] : "build/check"
+Dir.mkdir(DIR) unless Dir.exist?(DIR)
+START = 1_800_000_000_000
+
+def fresh(name)
+  path = "#{DIR}/#{name}.sqlite3"
+  [path, "#{path}-wal", "#{path}-shm"].each { |f| File.delete(f) if File.exist?(f) }
+  path
+end
+
+def connect(path)
+  Spinoff.sqlite(path, journal_mode: "wal", synchronous: "normal", foreign_keys: true, busy_timeout: 2000)
+end
+
+def setup(path)
+  db = connect(path)
+  db.run("CREATE TABLE IF NOT EXISTS bookings (id INTEGER PRIMARY KEY, guest TEXT NOT NULL)")
+  db.run("CREATE TABLE IF NOT EXISTS work_log (job_id INTEGER NOT NULL, worker TEXT NOT NULL)")
+  SpinJobs.install(db)
+  db
+end
+
+class Rollback < StandardError; end
+
+# Records each job it runs in work_log, on the worker's own connection.
+class LogHandler
+  def initialize(db, worker)
+    @db = db
+    @worker = worker
+  end
+
+  def perform(job)
+    @db.write("INSERT INTO work_log (job_id, worker) VALUES (?, ?)", [job.id, @worker])
+  end
+end
+
+# Fails until told to succeed.
+class FlakyHandler
+  def initialize = @succeed = false
+  def succeed! = @succeed = true
+
+  def perform(job)
+    raise ArgumentError, "provider said 503" unless @succeed
+  end
+end
+
+class RejectHandler
+  def perform(job) = raise(SpinJobs::Permanent, "address does not exist")
+end
+
+# Tells the parent it started, then waits for the parent's go-ahead.
+class SlowHandler
+  def initialize(started, go)
+    @started = started
+    @go = go
+  end
+
+  def perform(job)
+    @started.write("s")
+    @started.flush
+    @go.read(1)
+  end
+end
+
+def schema_and_enqueue
+  path = fresh("basics")
+  db = connect(path)
+  db.run("CREATE TABLE schema_info (version INTEGER NOT NULL)")
+  db.run("INSERT INTO schema_info (version) VALUES (7)")
+  SpinJobs.install(db)
+  SpinJobs.install(db)
+  check "install twice, own schema version", db.single_value("SELECT max(version) FROM spin_jobs_schema", []), 1
+  check "host schema_info untouched", db.single_value("SELECT version FROM schema_info", []), 7
+  db.run("CREATE TABLE bookings (id INTEGER PRIMARY KEY, guest TEXT NOT NULL)")
+  q = SpinJobs::Queue.new(db, SpinJobs::ManualClock.new(START))
+
+  id = nil
+  db.transaction do
+    db.write("INSERT INTO bookings (guest) VALUES (?)", ["Ada"])
+    id = q.enqueue("booking-1-confirm", "confirm", "{\"booking\":1,\"email\":\"ada@example.test\"}")
+  end
+  check "enqueue with the business write", "id=#{id} bookings=#{db[:bookings].count} pending=#{q.counts["pending"]}", "id=1 bookings=1 pending=1"
+  check "duplicate key", q.enqueue("booking-1-confirm", "confirm", "{}").inspect, "nil"
+
+  begin
+    db.transaction do
+      db.write("INSERT INTO bookings (guest) VALUES (?)", ["Bob"])
+      q.enqueue("booking-2-confirm", "confirm", "{}")
+      raise Rollback, "card declined"
+    end
+  rescue Rollback
+    nil
+  end
+  check "producer rollback leaves neither", "bookings=#{db[:bookings].count} jobs=#{db[:spin_jobs].count}", "bookings=1 jobs=1"
+
+  info = q.info(id)
+  check "inspect redacts the payload", info.to_s,
+        "#1 booking-1-confirm confirm pending attempts=0/5 run_at=#{START} error=- payload=[redacted 40 bytes]"
+  check "inspect can reveal it", q.info(id, reveal: true).payload.include?("ada@example.test"), true
+  db.close
+end
+
+def dormant_and_retries
+  path = fresh("retries")
+  db = setup(path)
+  clock = SpinJobs::ManualClock.new(START)
+  q = SpinJobs::Queue.new(db, clock, SpinJobs::Backoff.new(1000, 3000))
+  flaky = FlakyHandler.new
+  registry = SpinJobs::Registry.new
+  registry.register("flaky", flaky).register("reject", RejectHandler.new)
+  worker = SpinJobs::Worker.new(q, registry, lease_ms: 10_000)
+
+  q.enqueue("later", "flaky", "{}", run_at_ms: START + 60_000, max_attempts: 4)
+  check "future job stays dormant", worker.work_once, :idle
+  clock.advance(59_999)
+  check "still dormant a millisecond early", worker.work_once, :idle
+  clock.advance(1)
+
+  outcomes = []
+  delays = []
+  4.times do
+    before = clock.now_ms
+    outcomes << worker.work_once
+    due = db.single_value("SELECT run_at FROM spin_jobs WHERE key = 'later'", [])
+    delays << due - before
+    clock.advance(due - before)
+  end
+  check "attempts until exhausted", outcomes.join(","), "retry,retry,retry,failed"
+  check "bounded backoff (ms)", delays[0, 3].join(","), "1000,2000,3000"
+  info = q.list("failed").first
+  check "failed job", "attempts=#{info.attempts}/#{info.max_attempts} error=#{info.last_error}",
+        "attempts=4/4 error=ArgumentError: provider said 503"
+  check "nothing more to do", worker.work_once, :idle
+
+  flaky.succeed!
+  check "manual retry by id", q.retry_failed(info.id), true
+  check "retried job runs", worker.work_once, :done
+  check "retry of a job that is not failed", q.retry_failed(info.id), false
+
+  q.enqueue("bad-address", "reject", "{}")
+  check "permanent failure", worker.work_once, :failed
+  check "permanent failure uses one attempt", q.list("failed").first.attempts, 1
+  q.enqueue("nobody", "unknown", "{}")
+  check "unknown handler retries", worker.work_once, :retry
+  check "its error", q.list("pending").first.last_error, "no handler registered for unknown"
+  db.close
+end
+
+def stale_tokens
+  path = fresh("stale")
+  db = setup(path)
+  clock = SpinJobs::ManualClock.new(START)
+  q = SpinJobs::Queue.new(db, clock)
+  q.enqueue("one", "log", "{}", max_attempts: 2)
+  first = q.claim(1000)
+  check "claim", "attempt=#{first.attempt}", "attempt=1"
+  check "leased job is not claimed again", q.claim(1000).inspect, "nil"
+  clock.advance(1000)
+  second = q.claim(1000)
+  check "expired lease is claimed again", "same job=#{second.id == first.id} attempt=#{second.attempt}", "same job=true attempt=2"
+  check "old token cannot finish", q.finish(first), false
+  check "old token cannot fail", q.record_failure(first, "late"), false
+  check "current token finishes", q.finish(second), true
+  check "finished once", q.counts["done"], 1
+
+  q.enqueue("two", "log", "{}", max_attempts: 1)
+  q.claim(1000)
+  clock.advance(1000)
+  check "expired lease after the last attempt", q.claim(1000).inspect, "nil"
+  check "fails it instead", q.list("failed").first.last_error, "lease expired after the last attempt"
+  db.close
+end
+
+# A worker process dies with a job claimed: after its lease the job is claimed again.
+def process_exit
+  path = fresh("exit")
+  db = setup(path)
+  clock = SpinJobs::ManualClock.new(START)
+  q = SpinJobs::Queue.new(db, clock)
+  q.enqueue("survives", "log", "{}")
+  db.close
+  reader, writer = IO.pipe
+  pid = fork { claim_and_die(path, writer) }
+  writer.close
+  told = reader.read
+  reader.close
+  Process.wait(pid)
+  check "a worker claimed and exited", "#{told} exit=#{$?.exitstatus}", "claimed exit=3"
+  db = connect(path)
+  q = SpinJobs::Queue.new(db, clock)
+  check "not claimable while its lease runs", q.claim(5000).inspect, "nil"
+  clock.advance(5000)
+  job = q.claim(5000)
+  check "recovered", "attempt=#{job.attempt} finished=#{q.finish(job)}", "attempt=2 finished=true"
+  db.close
+end
+
+def claim_and_die(path, writer)
+  db = connect(path)
+  q = SpinJobs::Queue.new(db, SpinJobs::ManualClock.new(START))
+  job = q.claim(5000)
+  writer.write(job.nil? ? "nothing" : "claimed")
+  writer.close
+  exit!(3) # no finish, no close
+end
+
+# Two worker processes take 40 jobs from one WAL database at the same time.
+def competing_workers
+  path = fresh("compete")
+  db = setup(path)
+  q = SpinJobs::Queue.new(db, SpinJobs::ManualClock.new(START))
+  40.times { |i| q.enqueue("job-#{i}", "log", "{}") }
+  db.close
+  go_r, go_w = IO.pipe
+  done_r, done_w = IO.pipe
+  pids = ["a", "b"].map do |name|
+    fork { compete(path, name, go_r, done_w) }
+  end
+  go_r.close
+  done_w.close
+  go_w.write("gg") # both start together
+  go_w.close
+  reports = done_r.read.split(";").sort
+  done_r.close
+  pids.each { |pid| Process.wait(pid) }
+  db = connect(path)
+  check "workers stopped cleanly", reports.map { |r| r.split("=")[0] }.join(","), "a,b"
+  check "every job run once", db.single_value("SELECT count(DISTINCT job_id) FROM work_log", []), 40
+  check "no job run twice", db.single_value("SELECT count(*) FROM work_log", []), 40
+  check "one claim per job", db.single_value("SELECT max(attempts) FROM spin_jobs", []), 1
+  check "all done", SpinJobs::Queue.new(db).counts["done"], 40
+  db.close
+end
+
+def compete(path, name, go, done)
+  go.read(1)
+  db = connect(path)
+  registry = SpinJobs::Registry.new.register("log", LogHandler.new(db, name))
+  worker = SpinJobs::Worker.new(SpinJobs::Queue.new(db, SpinJobs::ManualClock.new(START)), registry)
+  count = 0
+  count += 1 while worker.work_once == :done
+  done.write("#{name}=#{count};")
+  done.close
+  db.close
+  exit!(0)
+end
+
+# While a handler runs, the database is not locked: the app writes with busy_timeout 0.
+def slow_handler
+  path = fresh("slow")
+  db = setup(path)
+  SpinJobs::Queue.new(db, SpinJobs::ManualClock.new(START)).enqueue("slow", "slow", "{}")
+  db.close
+  started_r, started_w = IO.pipe
+  go_r, go_w = IO.pipe
+  pid = fork { run_slow(path, started_w, go_r) }
+  started_w.close
+  go_r.close
+  started = started_r.read(1)
+  app = Spinoff.sqlite(path, busy_timeout: 0)
+  written = begin
+    app.write("INSERT INTO bookings (guest) VALUES (?)", ["during"])
+  rescue Spinoff::DatabaseBusy
+    "busy"
+  end
+  go_w.write("g")
+  go_w.close
+  Process.wait(pid)
+  check "app writes while a handler runs", "handler started=#{started == "s"} write=#{written}", "handler started=true write=1"
+  check "slow job then finished", "#{SpinJobs::Queue.new(app).counts["done"]} exit=#{$?.exitstatus}", "1 exit=0"
+  app.close
+end
+
+def run_slow(path, started, go)
+  db = connect(path)
+  registry = SpinJobs::Registry.new.register("slow", SlowHandler.new(started, go))
+  result = SpinJobs::Worker.new(SpinJobs::Queue.new(db, SpinJobs::ManualClock.new(START)), registry).work_once
+  db.close
+  exit!(result == :done ? 0 : 1)
+end
+
+def restart_and_prune
+  path = fresh("restart")
+  db = setup(path)
+  clock = SpinJobs::ManualClock.new(START)
+  q = SpinJobs::Queue.new(db, clock)
+  q.enqueue("p1", "log", "{}")
+  q.enqueue("p2", "log", "{}")
+  db.close
+  db = connect(path)
+  SpinJobs.install(db)
+  q = SpinJobs::Queue.new(db, clock)
+  check "pending work survives a restart", q.counts["pending"], 2
+  worker = SpinJobs::Worker.new(q, SpinJobs::Registry.new.register("log", LogHandler.new(db, "r")))
+  check "and runs", [worker.work_once, worker.work_once, worker.work_once].join(","), "done,done,idle"
+  clock.advance(86_400_000)
+  check "prune done jobs older than a day", q.prune_done(3_600_000), 2
+  db.close
+end
+
+# Raises RetryLater with a provider's wait, then Permanent.
+class ThrottledHandler
+  def initialize(wait_ms) = @wait_ms = wait_ms
+
+  def perform(job)
+    raise SpinJobs::RetryLater.new("throttled", @wait_ms) if job.attempt == 1
+    raise SpinJobs::Permanent, "may have been sent; reconcile"
+  end
+end
+
+def retry_later_and_dismiss
+  db = setup(fresh("dismiss"))
+  clock = SpinJobs::ManualClock.new(START)
+  q = SpinJobs::Queue.new(db, clock)
+  id = q.enqueue("t1", "throttled", "{}")
+  worker = SpinJobs::Worker.new(q, SpinJobs::Registry.new.register("throttled", ThrottledHandler.new(30_000)))
+  check "retry later", worker.work_once, :retry
+  check "waits the provider's 30 s, not the 1 s backoff", q.info(id).run_at - START, 30_000
+  clock.advance(29_999)
+  check "not before then", worker.work_once, :idle
+  clock.advance(1)
+  check "then fails for reconciliation", worker.work_once, :failed
+  short = SpinJobs::Worker.new(q, SpinJobs::Registry.new.register("throttled", ThrottledHandler.new(10)))
+  q.enqueue("t2", "throttled", "{}")
+  short.work_once
+  check "a shorter wait keeps the backoff", q.info(q.list("pending")[0].id).run_at - clock.now_ms, 1000
+  check "dismiss a failed job", [q.dismiss(id, "checked: delivered"), q.info(id).state, q.info(id).last_error].join(","),
+        "true,done,checked: delivered"
+  check "dismiss only a failed job", q.dismiss(id, "again"), false
+  db.close
+end
+
+def newer_schema
+  path = fresh("newer")
+  db = setup(path)
+  db.write("INSERT INTO spin_jobs_schema (version) VALUES (?)", [2])
+  message = begin
+    SpinJobs.install(db)
+    "installed"
+  rescue SpinJobs::Error => e
+    e.message
+  end
+  check "refuses a newer schema", message, "spin_jobs schema 2 is newer than this SpinJobs (1)"
+  db.close
+end
+
+schema_and_enqueue
+dormant_and_retries
+stale_tokens
+process_exit
+competing_workers
+slow_handler
+restart_and_prune
+retry_later_and_dismiss
+newer_schema
+puts $failures.zero? ? "all checks pass" : "#{$failures} checks failed"
+exit($failures.zero? ? 0 : 1)
