@@ -89,7 +89,7 @@ def schema_and_enqueue
   db.run("INSERT INTO schema_info (version) VALUES (7)")
   SpinJobs.install(db)
   SpinJobs.install(db)
-  check "install twice, own schema version", db.single_value("SELECT max(version) FROM spin_jobs_schema", []), 1
+  check "install twice, own schema version", db.single_value("SELECT max(version) FROM spin_jobs_schema", []), SpinJobs::SCHEMA_VERSION
   check "host schema_info untouched", db.single_value("SELECT version FROM schema_info", []), 7
   db.run("CREATE TABLE bookings (id INTEGER PRIMARY KEY, guest TEXT NOT NULL)")
   q = SpinJobs::Queue.new(db, SpinJobs::ManualClock.new(START))
@@ -503,14 +503,187 @@ end
 def newer_schema
   path = fresh("newer")
   db = setup(path)
-  db.write("INSERT INTO spin_jobs_schema (version) VALUES (?)", [2])
+  db.write("INSERT INTO spin_jobs_schema (version) VALUES (?)", [SpinJobs::SCHEMA_VERSION + 1])
   message = begin
     SpinJobs.install(db)
     "installed"
   rescue SpinJobs::Error => e
     e.message
   end
-  check "refuses a newer schema", message, "spin_jobs schema 2 is newer than this SpinJobs (1)"
+  check "refuses a newer schema", message,
+        "spin_jobs schema #{SpinJobs::SCHEMA_VERSION + 1} is newer than this SpinJobs (#{SpinJobs::SCHEMA_VERSION})"
+  db.close
+end
+
+class CorrelationHandler
+  attr_reader :seen
+  attr_accessor :fail_first
+
+  def initialize
+    @seen = []
+    @fail_first = false
+  end
+
+  def perform(job)
+    @seen << "#{job.key}|#{job.payload}|#{job.correlation_id || "-"}|#{job.attempt_id}"
+    if @fail_first && job.key == "order-1" && job.attempt == 1
+      raise ArgumentError, "transient for secret@example.test"
+    end
+  end
+end
+
+def correlation_and_attempts
+  db = setup(fresh("correlation"))
+  clock = SpinJobs::ManualClock.new(START)
+  q = SpinJobs::Queue.new(db, clock)
+
+  # Validation rejects malformed correlation IDs without writing rows.
+  bad_rejected = 0
+  ["", "has space", "line\nbreak", "a\rb", "x" * 129, "bad/slash", "a,b"].each do |bad|
+    begin
+      q.enqueue("bad-#{bad_rejected}", "corr", "{}", correlation_id: bad)
+    rescue ArgumentError
+      bad_rejected += 1
+    end
+  end
+  check "malformed correlation_ids rejected", "#{bad_rejected}/7 jobs=#{db[:spin_jobs].count}", "7/7 jobs=0"
+
+  id1 = q.enqueue("order-1", "corr", "raw-payload-1", max_attempts: 3, correlation_id: "req-0001")
+  dup = q.enqueue("order-1", "corr", "other", correlation_id: "req-9999")
+  id2 = q.enqueue("order-2", "corr", "raw-payload-2")
+  check "dedup key independent of correlation_id", "id1=#{id1} dup=#{dup.inspect} id2=#{id2}", "id1=1 dup=nil id2=2"
+  check "info shows correlation_id and redacts payload", q.info(id1).to_s,
+        "#1 order-1 corr pending attempts=0/3 run_at=#{START} error=- payload=[redacted 13 bytes] correlation_id=req-0001"
+  check "info omits correlation_id when nil", q.info(id2).to_s,
+        "#2 order-2 corr pending attempts=0/5 run_at=#{START} error=- payload=[redacted 13 bytes]"
+
+  handler = CorrelationHandler.new
+  handler.fail_first = true
+  events = []
+  on_event = ->(ev, job, detail) {
+    events << "#{ev}:#{job.key}:#{job.correlation_id || "-"}:#{job.attempt_id}:#{detail}"
+  }
+  registry = SpinJobs::Registry.new.register("corr", handler)
+  worker = SpinJobs::Worker.new(q, registry, on_event: on_event)
+
+  o1 = worker.work_once # order-1 attempt 1 fails -> retry
+  o2 = worker.work_once # order-2 attempt 1 succeeds (no correlation_id leakage!)
+  clock.advance(1000)
+  o3 = worker.work_once # order-1 attempt 2 succeeds with same correlation_id and new attempt_id
+  check "retry and sequential outcomes", "#{o1},#{o2},#{o3}", "retry,done,done"
+  check "handler saw distinct attempt_ids and preserved correlation_id", handler.seen.join(";"),
+        "order-1|raw-payload-1|req-0001|1:1;order-2|raw-payload-2|-|2:1;order-1|raw-payload-1|req-0001|1:2"
+  check "worker events correlate and hide raw message", events.join(";"),
+        "start:order-1:req-0001:1:1:;retry:order-1:req-0001:1:1:ArgumentError;" \
+        "start:order-2:-:2:1:;done:order-2:-:2:1:;" \
+        "start:order-1:req-0001:1:2:;done:order-1:req-0001:1:2:"
+
+  # A raising on_event callback never breaks job completion.
+  q.enqueue("order-3", "corr", "p3", correlation_id: "req-0003")
+  broken_worker = SpinJobs::Worker.new(q, registry, on_event: ->(_ev, _job, _detail) { raise "log disk full" })
+  check "raising on_event does not fail job", broken_worker.work_once, :done
+  db.close
+end
+
+def v1_migration_legacy_jobs_and_rollback
+  path = fresh("v1_upgrade")
+  db = connect(path)
+  # Authentic v1 schema (no correlation_id column) with a pre-existing queued job.
+  db.run(<<~SQL)
+    CREATE TABLE spin_jobs_schema (version INTEGER NOT NULL);
+    INSERT INTO spin_jobs_schema (version) VALUES (1);
+    CREATE TABLE spin_jobs (
+      id INTEGER PRIMARY KEY,
+      key TEXT NOT NULL UNIQUE,
+      handler TEXT NOT NULL,
+      payload TEXT NOT NULL,
+      payload_version INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('pending', 'running', 'done', 'failed')),
+      run_at INTEGER NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL,
+      lease_token TEXT,
+      lease_until INTEGER,
+      last_error TEXT,
+      last_error_kind TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX spin_jobs_due ON spin_jobs (state, run_at, id);
+  SQL
+  db.write(
+    "INSERT INTO spin_jobs (key, handler, payload, payload_version, state, run_at, max_attempts, created_at, updated_at) " \
+    "VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
+    ["legacy-1", "corr", "legacy-raw-bytes", 1, START, 3, START, START]
+  )
+
+  SpinJobs.install(db)
+  SpinJobs.install(db) # idempotent
+  check "v1 upgrades to v2", db.single_value("SELECT max(version) FROM spin_jobs_schema", []), 2
+
+  clock = SpinJobs::ManualClock.new(START)
+  q = SpinJobs::Queue.new(db, clock)
+  q.enqueue("new-2", "corr", "new-raw-bytes", correlation_id: "req-v2-2")
+  handler = CorrelationHandler.new
+  worker = SpinJobs::Worker.new(q, SpinJobs::Registry.new.register("corr", handler))
+  worker.work_once
+  worker.work_once
+  check "legacy and v2 jobs run together", handler.seen.join(";"),
+        "legacy-1|legacy-raw-bytes|-|1:1;new-2|new-raw-bytes|req-v2-2|2:1"
+
+  # Documented rollback to v1 preserves rows and payloads; re-running install upgrades again.
+  db.transaction(immediate: true) do
+    db.run("ALTER TABLE spin_jobs DROP COLUMN correlation_id")
+    db.run("DELETE FROM spin_jobs_schema WHERE version > 1")
+  end
+  v_after = db.single_value("SELECT max(version) FROM spin_jobs_schema", [])
+  rows_after = db.single_value("SELECT count(*) FROM spin_jobs WHERE payload = 'legacy-raw-bytes'", [])
+  SpinJobs.install(db)
+  v_reup = db.single_value("SELECT max(version) FROM spin_jobs_schema", [])
+  check "rollback to v1 and re-upgrade", "v=#{v_after} legacy=#{rows_after} reup=#{v_reup}", "v=1 legacy=1 reup=2"
+  db.close
+end
+
+class CorrLogHandler
+  def initialize(db) = @db = db
+
+  def perform(job)
+    @db.write("INSERT INTO corr_log (job_key, corr, attempt_id) VALUES (?, ?, ?)",
+              [job.key, job.correlation_id || "-", job.attempt_id])
+  end
+end
+
+def concurrent_workers_correlation
+  path = fresh("corr_workers")
+  db = setup(path)
+  db.run("CREATE TABLE corr_log (job_key TEXT NOT NULL, corr TEXT NOT NULL, attempt_id TEXT NOT NULL)")
+  q = SpinJobs::Queue.new(db, SpinJobs::ManualClock.new(START))
+  6.times do |i|
+    cid = i.even? ? "req-worker-#{i}" : nil
+    q.enqueue("cw-#{i}", "record", "p#{i}", correlation_id: cid)
+  end
+  db.close
+
+  pids = 2.times.map do
+    fork do
+      wdb = connect(path)
+      wq = SpinJobs::Queue.new(wdb, SpinJobs::ManualClock.new(START))
+      worker = SpinJobs::Worker.new(wq, SpinJobs::Registry.new.register("record", CorrLogHandler.new(wdb)))
+      loop do
+        r = worker.work_once
+        break if r == :idle
+      end
+      wdb.close
+      exit!(0)
+    end
+  end
+  pids.each { |pid| Process.wait(pid) }
+
+  db = connect(path)
+  rows = []
+  db.each_values("SELECT job_key, corr, attempt_id FROM corr_log ORDER BY job_key", []) { |r| rows << "#{r[0]}=#{r[1]}" }
+  check "concurrent workers preserve correlation without leakage", rows.join(","),
+        "cw-0=req-worker-0,cw-1=-,cw-2=req-worker-2,cw-3=-,cw-4=req-worker-4,cw-5=-"
   db.close
 end
 
@@ -526,5 +699,8 @@ retry_later_and_dismiss
 busy_database
 private_errors
 newer_schema
+correlation_and_attempts
+v1_migration_legacy_jobs_and_rollback
+concurrent_workers_correlation
 puts $failures.zero? ? "all checks pass" : "#{$failures} checks failed"
 exit($failures.zero? ? 0 : 1)

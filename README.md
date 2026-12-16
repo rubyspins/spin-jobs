@@ -65,7 +65,21 @@ and `#prune_done(older_than_ms)`. With Road, `require "spin_jobs/road_cli"` and
 `SpinJobs::RoadCLI.register(cli, connector, registry)` add `jobs work`, `once`, `counts`,
 `list`, `show`, `retry` and `dismiss`.
 
+### Correlation IDs
+
+`enqueue(..., correlation_id: request_id)` stores an optional ID (1–128 bytes of
+`[A-Za-z0-9._:-]`) apart from the payload and key. Jobs keep it across retries;
+`Job#attempt_id` (`"id:attempt"`) tells attempts apart. `Worker.new(..., on_event: ->(event, job, kind) {})`
+reports `start`, `done`, `retry`, `failed`, `stale` and `unrecorded`, never payloads or messages.
+
 The tables are `spin_jobs` and `spin_jobs_schema`. Your own `schema_info` is untouched.
+`SpinJobs.install` upgrades schema 1 to 2 in place by adding a nullable `correlation_id`
+column. To go back, restore a backup, or with no new worker running (SQLite 3.35+):
+
+```sql
+ALTER TABLE spin_jobs DROP COLUMN correlation_id;
+DELETE FROM spin_jobs_schema WHERE version > 1;
+```
 
 ## Native builds
 

@@ -22,16 +22,36 @@ require_relative "spin_jobs/version"
 module SpinJobs
   TABLE = "spin_jobs"
   # This library's own schema version, kept in spin_jobs_schema; the host's schema_info
-  # sequence is not touched.
-  SCHEMA_VERSION = 1
+  # sequence is not touched. Version 2 adds the nullable correlation_id column.
+  SCHEMA_VERSION = 2
+  CORRELATION_ID_MAX_BYTES = 128
 
   PENDING = "pending"
   RUNNING = "running"
   DONE = "done"
   FAILED = "failed"
 
-  # Creates the tables when missing; safe to run on every boot or from a migration.
-  # Raises when the database holds a newer SpinJobs schema than this code knows.
+  # Bounded safe ASCII allowlist (1..128 bytes of [A-Za-z0-9._:-]) so correlation IDs
+  # are safe in operator views, logs and headers without coupling to any web framework.
+  def self.valid_correlation_id?(value)
+    return false unless value.is_a?(String)
+    len = value.bytesize
+    return false if len == 0 || len > CORRELATION_ID_MAX_BYTES
+    i = 0
+    while i < len
+      b = value.getbyte(i)
+      ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+           b == 45 || b == 46 || b == 58 || b == 95 # - . : _
+      return false unless ok
+      i += 1
+    end
+    true
+  end
+
+  # Creates the tables when missing and applies forward SpinJobs schema upgrades (v1 -> v2
+  # adds the nullable correlation_id column without rewriting existing rows); safe to run
+  # on every boot or from a migration. Raises when the database holds a newer SpinJobs
+  # schema than this code knows.
   def self.install(db)
     db.transaction(immediate: true) do
       db.run(<<~SQL)
@@ -51,12 +71,20 @@ module SpinJobs
           last_error TEXT,
           last_error_kind TEXT,
           created_at INTEGER NOT NULL,
-          updated_at INTEGER NOT NULL
+          updated_at INTEGER NOT NULL,
+          correlation_id TEXT
         );
         CREATE INDEX IF NOT EXISTS spin_jobs_due ON spin_jobs (state, run_at, id);
       SQL
       version = db.single_value("SELECT max(version) FROM spin_jobs_schema", [])
       if version.nil?
+        db.write("INSERT INTO spin_jobs_schema (version) VALUES (?)", [SCHEMA_VERSION])
+      elsif version < SCHEMA_VERSION
+        if version < 2
+          has_col = false
+          db.each_values("PRAGMA table_info(spin_jobs)", []) { |r| has_col = true if r[1] == "correlation_id" }
+          db.run("ALTER TABLE spin_jobs ADD COLUMN correlation_id TEXT") unless has_col
+        end
         db.write("INSERT INTO spin_jobs_schema (version) VALUES (?)", [SCHEMA_VERSION])
       elsif version > SCHEMA_VERSION
         raise Error, "spin_jobs schema #{version} is newer than this SpinJobs (#{SCHEMA_VERSION})"
@@ -96,11 +124,13 @@ module SpinJobs
     end
   end
 
-  # One claimed job, as a handler sees it. token proves the claim when finishing.
+  # One claimed job, as a handler sees it. token proves the claim when finishing;
+  # correlation_id (optional) tracks the originating request/operation across attempts,
+  # while attempt_id ("#{id}:#{attempt}") distinguishes each attempt.
   class Job
-    attr_reader :id, :key, :handler, :payload, :version, :attempt, :token
+    attr_reader :id, :key, :handler, :payload, :version, :attempt, :token, :correlation_id, :attempt_id
 
-    def initialize(id, key, handler, payload, version, attempt, token)
+    def initialize(id, key, handler, payload, version, attempt, token, correlation_id = nil)
       @id = id
       @key = key
       @handler = handler
@@ -108,12 +138,14 @@ module SpinJobs
       @version = version
       @attempt = attempt
       @token = token
+      @correlation_id = correlation_id
+      @attempt_id = "#{id}:#{attempt}"
     end
   end
 
   # A job as an operator sees it. The payload is redacted unless asked for.
   class Info
-    attr_reader :id, :key, :handler, :state, :attempts, :max_attempts, :run_at, :last_error, :payload
+    attr_reader :id, :key, :handler, :state, :attempts, :max_attempts, :run_at, :last_error, :payload, :correlation_id
 
     # last_error is the full message only with reveal: a handler's exception message can
     # hold private data. Otherwise it is the kind: the exception's class, the library's
@@ -130,18 +162,20 @@ module SpinJobs
       @last_error = reveal || row[7].nil? ? row[7] : row[9]
       raw = row[8].to_s
       @payload = reveal ? raw : "[redacted #{raw.bytesize} bytes]"
+      @correlation_id = row[10]
     end
 
     def to_s
-      "##{@id} #{@key} #{@handler} #{@state} attempts=#{@attempts}/#{@max_attempts} " \
-        "run_at=#{@run_at} error=#{@last_error.nil? ? "-" : @last_error} payload=#{@payload}"
+      base = "##{@id} #{@key} #{@handler} #{@state} attempts=#{@attempts}/#{@max_attempts} " \
+             "run_at=#{@run_at} error=#{@last_error.nil? ? "-" : @last_error} payload=#{@payload}"
+      @correlation_id.nil? ? base : "#{base} correlation_id=#{@correlation_id}"
     end
   end
 
   # Enqueue, claim, finish and retry on one connection. The connection is the caller's:
   # enqueue inside the app's transaction to commit both together.
   class Queue
-    INFO_COLUMNS = "id, key, handler, state, attempts, max_attempts, run_at, last_error, payload, last_error_kind"
+    INFO_COLUMNS = "id, key, handler, state, attempts, max_attempts, run_at, last_error, payload, last_error_kind, correlation_id"
 
     attr_reader :clock
 
@@ -153,16 +187,20 @@ module SpinJobs
     end
 
     # Adds a job unless one with key exists. Returns its id, or nil for a duplicate key.
-    # run_at_ms: when it becomes due (default: now). Inside a caller's transaction it
-    # commits or rolls back with it.
-    def enqueue(key, handler, payload, version: 1, run_at_ms: nil, max_attempts: 5)
+    # run_at_ms: when it becomes due (default: now). correlation_id: optional bounded
+    # ASCII identifier (for example an HTTP X-Request-Id), stored independently of payload
+    # and deduplication key. Inside a caller's transaction it commits or rolls back with it.
+    def enqueue(key, handler, payload, version: 1, run_at_ms: nil, max_attempts: 5, correlation_id: nil)
       raise ArgumentError, "max_attempts must be at least 1" if max_attempts < 1
+      if !correlation_id.nil? && !SpinJobs.valid_correlation_id?(correlation_id)
+        raise ArgumentError, "invalid correlation_id: #{correlation_id.inspect}"
+      end
       now = @clock.now_ms
       due = run_at_ms.nil? ? now : run_at_ms
       changed = @db.write(
-        "INSERT INTO spin_jobs (key, handler, payload, payload_version, state, run_at, max_attempts, created_at, updated_at) " \
-        "VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?) ON CONFLICT (key) DO NOTHING",
-        [key, handler, payload, version, due, max_attempts, now, now]
+        "INSERT INTO spin_jobs (key, handler, payload, payload_version, state, run_at, max_attempts, created_at, updated_at, correlation_id) " \
+        "VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?) ON CONFLICT (key) DO NOTHING",
+        [key, handler, payload, version, due, max_attempts, now, now, correlation_id]
       )
       changed == 1 ? @db.last_insert_id : nil
     end
@@ -194,8 +232,8 @@ module SpinJobs
             "WHERE id = ?",
             [token, now + lease_ms, now, id]
           )
-          @db.each_values("SELECT id, key, handler, payload, payload_version, attempts FROM spin_jobs WHERE id = ?", [id]) do |r|
-            job = Job.new(r[0], r[1], r[2], r[3], r[4], r[5], token)
+          @db.each_values("SELECT id, key, handler, payload, payload_version, attempts, correlation_id FROM spin_jobs WHERE id = ?", [id]) do |r|
+            job = Job.new(r[0], r[1], r[2], r[3], r[4], r[5], token, r[6])
           end
         end
       end
@@ -335,12 +373,16 @@ module SpinJobs
     # the database is busy. The handler has already run then, so it is never run again
     # in place; past settle_ms (time between retries, each retry also waits the
     # connection's busy_timeout) the job is left to its lease.
-    def initialize(queue, registry, lease_ms: 60_000, poll_ms: 1000, settle_ms: 30_000)
+    # on_event: optional callable receiving (event_name, job, detail) where event_name is
+    # "start", "done", "retry", "failed", "stale", or "unrecorded" and detail is "" or the
+    # non-sensitive error kind (never raw payloads or exception messages).
+    def initialize(queue, registry, lease_ms: 60_000, poll_ms: 1000, settle_ms: 30_000, on_event: nil)
       @queue = queue
       @registry = registry
       @lease_ms = lease_ms
       @poll_ms = poll_ms
       @settle_ms = settle_ms
+      @on_event = on_event
       @stopping = false
     end
 
@@ -358,6 +400,7 @@ module SpinJobs
         return :busy
       end
       return :idle if job.nil?
+      emit_event("start", job, "")
       handler = @registry[job.handler]
       if handler.nil?
         message = "no handler registered for #{job.handler}"
@@ -373,8 +416,13 @@ module SpinJobs
         return settle_failure(job, "#{e.class.name}: #{e.message}", e.class.name, false, 0)
       end
       finished = settle { @queue.finish(job) }
-      return :unrecorded if finished.nil?
-      finished ? :done : :stale
+      if finished.nil?
+        emit_event("unrecorded", job, "")
+        return :unrecorded
+      end
+      outcome = finished ? :done : :stale
+      emit_event(finished ? "done" : "stale", job, "")
+      outcome
     end
 
     # Works until stop (or SIGTERM, if trap_term), sleeping poll_ms when nothing is due.
@@ -399,9 +447,25 @@ module SpinJobs
 
     def settle_failure(job, message, kind, permanent, delay_ms)
       state = settle { @queue.record_failure(job, message, permanent: permanent, delay_ms: delay_ms, kind: kind) }
-      return :unrecorded if state.nil?
-      return :stale if state == false
-      state == FAILED ? :failed : :retry
+      if state.nil?
+        emit_event("unrecorded", job, kind)
+        return :unrecorded
+      end
+      if state == false
+        emit_event("stale", job, kind)
+        return :stale
+      end
+      outcome = state == FAILED ? :failed : :retry
+      emit_event(state == FAILED ? "failed" : "retry", job, kind)
+      outcome
+    end
+
+    def emit_event(event, job, detail)
+      cb = @on_event
+      return if cb.nil?
+      cb.call(event, job, detail)
+    rescue StandardError
+      nil
     end
 
     # Runs the block until it gets past a busy database, for at most settle_ms. Returns
