@@ -15,16 +15,16 @@
 #   jobs dismiss ID NOTE   settle a failed job by hand: done, with NOTE as its last error
 module SpinJobs
   module RoadCLI
-    def self.register(cli, connector, registry, clock = SystemClock.new, lease_ms: 60_000, poll_ms: 1000)
+    def self.register(cli, connector, registry, clock = SystemClock.new, lease_ms: 60_000, poll_ms: 1000, on_event: nil)
       cli.command("jobs work", "Run queued jobs until SIGTERM") do |args|
         db = connector.connect
-        Worker.new(Queue.new(db, clock), registry, lease_ms: lease_ms, poll_ms: poll_ms).run
+        Worker.new(Queue.new(db, clock), registry, lease_ms: lease_ms, poll_ms: poll_ms, on_event: on_event).run
         db.close
         0
       end
       cli.command("jobs once", "Run at most one due job") do |args|
         db = connector.connect
-        outcome = Worker.new(Queue.new(db, clock), registry, lease_ms: lease_ms).work_once
+        outcome = Worker.new(Queue.new(db, clock), registry, lease_ms: lease_ms, on_event: on_event).work_once
         db.close
         puts outcome
         outcome == :failed ? 1 : 0

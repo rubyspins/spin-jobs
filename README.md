@@ -65,7 +65,26 @@ and `#prune_done(older_than_ms)`. With Road, `require "spin_jobs/road_cli"` and
 `SpinJobs::RoadCLI.register(cli, connector, registry)` add `jobs work`, `once`, `counts`,
 `list`, `show`, `retry` and `dismiss`.
 
+### Correlation metadata and schema upgrades
+
+Pass an optional `correlation_id:` to `Queue#enqueue` (1..128 safe ASCII bytes of
+`[A-Za-z0-9._:-]`, for example a Road `request_id`). It is stored independently of `payload`
+and the deduplication `key`, stays unchanged across retries and stale-lease recoveries, and
+is exposed on `Job#correlation_id` and `Info#correlation_id` while `Job#attempt_id`
+(`"#{job.id}:#{job.attempt}"`) distinguishes each attempt. Pass `on_event: ->(event, job, detail) { ... }`
+to `Worker.new` (or `RoadCLI.register`) to emit lifecycle events (`start`, `done`, `retry`,
+`failed`, `stale`, `unrecorded`) with non-sensitive error kinds.
+
 The tables are `spin_jobs` and `spin_jobs_schema`. Your own `schema_info` is untouched.
+`SpinJobs.install(db)` is idempotent and upgrades schema v1 to v2 in place by adding the
+nullable `correlation_id TEXT` column without rewriting existing rows or legacy payloads
+(existing queued jobs read `correlation_id == nil`). To roll back to a v1 binary, restore
+the pre-upgrade SQLite backup or (on SQLite 3.35+ when no v2 worker is running) run:
+
+```sql
+ALTER TABLE spin_jobs DROP COLUMN correlation_id;
+DELETE FROM spin_jobs_schema WHERE version > 1;
+```
 
 ## Native builds
 
