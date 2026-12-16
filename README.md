@@ -104,6 +104,8 @@ SPINEL_ROOT=… SPINOFF_SRC=… ROAD_SRC=… bin/verify
 byte), then installs the built gems in an empty `GEM_HOME` and runs the examples from
 there both ways.
 
+`rdoc --server` previews the API reference at http://localhost:4000 (RDoc 8.1 or later). The released one is at https://rubyspins.org/api/spin-jobs/.
+
 ## Licence
 
 MIT
