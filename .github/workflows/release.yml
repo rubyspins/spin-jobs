@@ -1,0 +1,76 @@
+# Pushing a vX.Y.Z tag publishes the gem to RubyGems and creates the GitHub release, so the
+# two never drift apart. RubyGems trusts this workflow (trusted publishing): no API key.
+# To publish a tag that already exists, run it by hand with that tag.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to publish, e.g. v0.2.0
+        required: true
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      TITLE: "" # release title prefix; empty means the gem name
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 0
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - name: Check the tag matches the gemspec
+        run: |
+          read -r name version < <(ruby -e 'spec = Gem::Specification.load(Dir["*.gemspec"].first); puts "#{spec.name} #{spec.version}"')
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not match $name $version in the gemspec"
+            exit 1
+          fi
+          echo "GEM=$name" >> "$GITHUB_ENV"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Build
+        run: |
+          mkdir -p pkg
+          if [ -x bin/package ]; then
+            bin/package
+          else
+            gem build ./*.gemspec --output "pkg/$GEM-$VERSION.gem"
+          fi
+      - uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
+      - name: Push to RubyGems
+        run: |
+          if curl -fsS "https://rubygems.org/api/v1/versions/$GEM.json" | grep -q "\"number\":\"$VERSION\""; then
+            echo "$GEM $VERSION is already on RubyGems."
+          else
+            gem push "pkg/$GEM-$VERSION.gem"
+          fi
+      - name: Create the GitHub release
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "Release $TAG already exists."
+            exit 0
+          fi
+          # Notes: this version's CHANGELOG.md section, headed "## [X.Y.Z] ..." or "## X.Y.Z ...".
+          awk -v v="$VERSION" '
+            /^## / { if (found) exit; h = $2; gsub(/[][]/, "", h); if (h == v) { found = 1; next } }
+            found
+          ' CHANGELOG.md > notes.md 2> /dev/null || true
+          flags=()
+          case "$VERSION" in *[a-z]*) flags+=(--prerelease) ;; esac
+          if [ -s notes.md ]; then flags+=(--notes-file notes.md); else flags+=(--generate-notes); fi
+          gh release create "$TAG" "pkg/$GEM-$VERSION.gem" --verify-tag --title "${TITLE:-$GEM} $VERSION" "${flags[@]}"
