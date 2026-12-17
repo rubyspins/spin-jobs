@@ -93,7 +93,7 @@ spinel --strict-require -I "$(lib spin-jobs)/lib" -I "$(lib spin-off)/lib" app.r
 ## Tested with
 
 CRuby 3.3, 3.4 and 4.0. Native on macOS 15 arm64 and Ubuntu 24.04 amd64 with Spinel
-[`2cee0d0120`](https://github.com/rubyspins/spinel/commit/2cee0d0120746651d799d2841bee69864037b041)
+[`4179478788`](https://github.com/rubyspins/spinel/commit/4179478788f298873e8206d07c503f664bd90723)
 (the revision Spin Road pins), spin-off 0.9.0 and Spin Road 0.7.0.
 
 ```sh
