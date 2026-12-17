@@ -40,7 +40,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       LANG: en_US.UTF-8
-      SPINEL_ROOT: ${{ github.workspace }}/../spinel
+      SPINEL_ROOT: ${{ github.workspace }}/.spinel # actions/cache refuses paths with ..
       SPINOFF_SRC: ${{ github.workspace }}/../spinoff
       ROAD_SRC: ${{ github.workspace }}/../spin-road
     steps:
@@ -62,6 +62,9 @@ jobs:
           git -C "$SPINEL_ROOT" checkout --detach "$SPINEL_REV"
           make -C "$SPINEL_ROOT" deps
           make -C "$SPINEL_ROOT" -j4
+      - name: Use Clang on pull requests # it compiles faster; main keeps GCC
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        run: sudo ln -sf "$(command -v clang)" /usr/local/bin/cc
       - name: Check compiler revision
         run: |
           test "$(git -C "$SPINEL_ROOT" rev-parse HEAD)" = "$SPINEL_REV"
