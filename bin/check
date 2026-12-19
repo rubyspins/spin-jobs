@@ -1,12 +1,17 @@
 #!/bin/sh
-# Runs check.rb on CRuby, compiles the same file with Spinel, runs the binary and diffs
-# the two outputs. Each run must also pass its own assertions.
+# Runs check.rb on CRuby, compiles the same file with Spinel twice and diffs each binary's
+# output against CRuby's. Each run must also pass its own assertions.
+#
+#   native: no signatures at all (--no-inline-rbs), Spinel's own inference.
+#   rbs:    seeded with sig/ (--rbs sig), refused at compile time if the code contradicts
+#           a signature or drops one (--strict-rbs), and built with -DSP_RBS_CHECK, so a
+#           value that reaches a seeded slot with another type aborts the run.
 #
 #   SPINEL_ROOT=/path/to/spinel SPINOFF_LIB=/path/to/spinoff/lib bin/check
 #
 # SPINOFF_LIB is the lib directory of a spin-off checkout at v0.8.1 or later. With
 # ROAD_LIB (Road 0.4.3 or later) it also runs the shop example (examples/shop.rb, its
-# jobs commands on Road::CLI) through examples/transcript.sh on both runtimes.
+# jobs commands on Road::CLI) through examples/transcript.sh on CRuby and as both builds.
 set -eu
 cd "$(dirname "$0")/.."
 : "${SPINEL_ROOT:?set SPINEL_ROOT to a built Spinel checkout}"
@@ -21,44 +26,60 @@ status=0
 ruby -I "$SPINOFF_LIB" check.rb build/data-ruby > build/check-ruby.txt 2>&1 || status=1
 echo "ruby:   $(tail -n 1 build/check-ruby.txt)"
 
-if "$SPINEL_ROOT/bin/spinel" --strict-require -I lib -I "$SPINOFF_LIB" check.rb -o build/check-native \
-     > build/check-native.build.log 2>&1; then
-  grep -i 'refus' build/check-native.build.log || echo "build:  no refusals"
-  build/check-native build/data-native > build/check-native.txt 2>&1 || status=1
-  echo "native: $(tail -n 1 build/check-native.txt)"
-  if diff build/check-ruby.txt build/check-native.txt > build/check.diff; then
-    lines=$(wc -l < build/check-ruby.txt)
-    echo "parity: outputs identical ($((lines + 0)) lines)"
+build() { # name source spinel-flags...
+  name=$1
+  src=$2
+  shift 2
+  if "$SPINEL_ROOT/bin/spinel" --strict-require "$@" -I lib -I "$SPINOFF_LIB" "$src" \
+       -o "build/$name" > "build/$name.build.log" 2>&1; then
+    grep -i 'refus' "build/$name.build.log" || echo "$name: built, no refusals"
   else
-    echo "parity: outputs differ (build/check.diff)"
+    echo "$name: build failed (build/$name.build.log)"
+    tail -n 5 "build/$name.build.log"
+    return 1
+  fi
+}
+
+# Signed builds trust sig/, refuse code that contradicts or drops a signature, and abort
+# when a value reaches a signed slot with another type.
+RBS_FLAGS="--rbs sig --strict-rbs"
+RBS_CC="--cc=${CC:-cc} -DSP_RBS_CHECK"
+
+for kind in native rbs; do
+  if [ "$kind" = native ]; then
+    build check-native check.rb --no-inline-rbs || { status=1; continue; }
+  else
+    build check-rbs check.rb $RBS_FLAGS "$RBS_CC" || { status=1; continue; }
+  fi
+  "build/check-$kind" "build/data-$kind" > "build/check-$kind.txt" 2>&1 || status=1
+  echo "$kind: $(tail -n 1 "build/check-$kind.txt")"
+  if diff build/check-ruby.txt "build/check-$kind.txt" > "build/check-$kind.diff"; then
+    echo "parity ($kind): outputs identical ($(($(wc -l < build/check-ruby.txt) + 0)) lines)"
+  else
+    echo "parity ($kind): outputs differ (build/check-$kind.diff)"
     status=1
   fi
-else
-  echo "build:  failed (build/check-native.build.log)"
-  tail -n 5 build/check-native.build.log
-  status=1
-fi
+done
 
 if [ -n "${ROAD_LIB:-}" ]; then
-  mkdir -p build/shop-ruby build/shop-native
+  mkdir -p build/shop-ruby
   examples/transcript.sh build/shop-ruby ruby -I lib -I "$SPINOFF_LIB" -I "$ROAD_LIB" examples/shop.rb \
     > build/shop-ruby.txt 2>&1
-  if "$SPINEL_ROOT/bin/spinel" --strict-require -I lib -I "$SPINOFF_LIB" -I "$ROAD_LIB" examples/shop.rb \
-       -o build/shop > build/shop.build.log 2>&1; then
-    grep -i 'refus' build/shop.build.log || echo "shop:   built, no refusals"
-    examples/transcript.sh build/shop-native build/shop > build/shop-native.txt 2>&1
-    if diff build/shop-ruby.txt build/shop-native.txt > build/shop.diff && grep -q '(worker exit 0)' build/shop-ruby.txt; then
-      lines=$(wc -l < build/shop-ruby.txt)
-      echo "shop:   transcripts identical ($((lines + 0)) lines), worker stopped on SIGTERM"
+  for kind in native rbs; do
+    if [ "$kind" = native ]; then
+      build "shop-$kind" examples/shop.rb --no-inline-rbs -I "$ROAD_LIB" || { status=1; continue; }
     else
-      echo "shop:   transcripts differ or the worker did not stop (build/shop.diff)"
+      build "shop-$kind" examples/shop.rb $RBS_FLAGS "$RBS_CC" -I "$ROAD_LIB" || { status=1; continue; }
+    fi
+    mkdir -p "build/shop-$kind-data"
+    examples/transcript.sh "build/shop-$kind-data" "build/shop-$kind" > "build/shop-$kind.txt" 2>&1
+    if diff build/shop-ruby.txt "build/shop-$kind.txt" > "build/shop-$kind.diff" && grep -q '(worker exit 0)' build/shop-ruby.txt; then
+      echo "shop ($kind): transcripts identical ($(($(wc -l < build/shop-ruby.txt) + 0)) lines), worker stopped on SIGTERM"
+    else
+      echo "shop ($kind): transcripts differ or the worker did not stop (build/shop-$kind.diff)"
       status=1
     fi
-  else
-    echo "shop:   build failed (build/shop.build.log)"
-    tail -n 5 build/shop.build.log
-    status=1
-  fi
+  done
 else
   echo "shop:   skipped (set ROAD_LIB to run the Road::CLI example)"
 fi

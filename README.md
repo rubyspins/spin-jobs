@@ -90,6 +90,32 @@ lib() { ruby -e "print Gem::Specification.find_by_name('$1').full_gem_path"; }
 spinel --strict-require -I "$(lib spin-jobs)/lib" -I "$(lib spin-off)/lib" app.rb -o app
 ```
 
+## Type signatures
+
+The gem ships RBS signatures for its public API in `sig/spin_jobs.rbs`: `SpinJobs.install`,
+`Queue`, `Job`, `Info`, `Registry`, `Worker`, `Backoff`, the two clocks, the errors and
+`RoadCLI.register`. Editors and type checkers that read RBS pick them up from the
+installed gem, and `rbs -I sig validate` checks them.
+
+Spinel can take them too (`--rbs`). It trusts a signature and emits native code from it,
+so `--strict-rbs` is worth passing with it: it refuses a build where the code contradicts
+or silently drops a signature.
+
+```sh
+spinel --strict-require --rbs "$(lib spin-jobs)/sig" --strict-rbs \
+  -I "$(lib spin-jobs)/lib" -I "$(lib spin-off)/lib" app.rb -o app
+```
+
+With `--rbs`, a call that passes a statically wrong type is a compile error instead of an
+error at run time. Under `--strict-rbs` that includes a value read from the database and
+passed on as it is, such as `queue.info(db.single_value(sql, []))`: its type is known
+only at run time, so convert it first (`.to_i`). `Queue#counts` is typed as a Hash with
+untyped keys and values, the form Spinel builds for it.
+
+The database is typed by the methods SpinJobs calls on it (`SpinJobs::_Database`), and
+handlers, clocks and `on_event:` by theirs, since spin-off ships no signatures yet. Keep
+`sig/` in step with the code: a wrong signature is a wrong native program.
+
 ## Tested with
 
 CRuby 3.3, 3.4 and 4.0. Native on macOS 15 arm64 and Ubuntu 24.04 amd64 with Spinel
@@ -100,9 +126,11 @@ CRuby 3.3, 3.4 and 4.0. Native on macOS 15 arm64 and Ubuntu 24.04 amd64 with Spi
 SPINEL_ROOT=… SPINOFF_SRC=… ROAD_SRC=… bin/verify
 ```
 
-`bin/verify` runs `bin/check` (every check on CRuby and native, outputs compared byte for
-byte), then installs the built gems in an empty `GEM_HOME` and runs the examples from
-there both ways.
+`bin/verify` runs `bin/check` (every check on CRuby and natively twice, without signatures
+and with `sig/` under `--strict-rbs` and `-DSP_RBS_CHECK`, outputs compared byte for
+byte), then installs the built gems in an empty `GEM_HOME`, checks the gem ships `sig/`,
+and runs the examples from there on CRuby and natively, without signatures and with the
+gem's own.
 
 `rdoc --server` previews the API reference at http://localhost:4000 (RDoc 8.1 or later). The released one is at https://rubyspins.org/api/spin-jobs/.
 

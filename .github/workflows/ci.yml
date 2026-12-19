@@ -1,5 +1,6 @@
-# test:   check.rb on every supported CRuby.
-# native: bin/verify on arm64 and amd64: bin/check (CRuby against native, byte for byte),
+# test:   rbs -I sig validate and check.rb on every supported CRuby.
+# native: bin/verify on arm64 and amd64: bin/check (CRuby against native builds without
+#         signatures and with sig/ under --strict-rbs and SP_RBS_CHECK, byte for byte),
 #         then the built gems installed in an empty GEM_HOME and the examples run from
 #         there on both runtimes. Spinel is the revision Road pins, built once per image.
 name: CI
@@ -28,7 +29,8 @@ jobs:
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: ${{ matrix.ruby }}
-      - run: gem install --no-document sqlite3
+      - run: gem install --no-document sqlite3 rbs
+      - run: rbs -I sig validate
       - run: git clone --depth 1 --branch "$SPINOFF_REF" https://github.com/rubyspins/spinoff.git ../spinoff
       - run: mkdir -p build && ruby -I lib -I ../spinoff/lib check.rb build/check
 

@@ -233,7 +233,7 @@ module SpinJobs
             [token, now + lease_ms, now, id]
           )
           @db.each_values("SELECT id, key, handler, payload, payload_version, attempts, correlation_id FROM spin_jobs WHERE id = ?", [id]) do |r|
-            job = Job.new(r[0], r[1], r[2], r[3], r[4], r[5], token, r[6])
+            job = Job.new(r[0].to_i, r[1], r[2], r[3], r[4].to_i, r[5].to_i, token, r[6])
           end
         end
       end
@@ -317,7 +317,7 @@ module SpinJobs
     # Job counts by state, every state listed.
     def counts
       result = {PENDING => 0, RUNNING => 0, DONE => 0, FAILED => 0}
-      @db.each_values("SELECT state, count(*) FROM spin_jobs GROUP BY state", []) { |r| result[r[0]] = r[1] }
+      @db.each_values("SELECT state, count(*) FROM spin_jobs GROUP BY state", []) { |r| result[r[0].to_s] = r[1].to_i }
       result
     end
 
