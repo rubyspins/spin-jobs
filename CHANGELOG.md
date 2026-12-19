@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- RBS signatures for the public API in `sig/spin_jobs.rbs`, shipped in the gem. CI
+  validates them with `rbs`, and `bin/check` also builds the checks (and the shop example)
+  with them under Spinel's `--strict-rbs` and `-DSP_RBS_CHECK`, compared with CRuby byte
+  for byte.
+- `Queue#claim` hands `Job.new` its id, payload version and attempt as Integers, and
+  `Queue#counts` its keys as Strings and counts as Integers, also in native code. Their
+  values are unchanged.
+
 ## 0.1.0 (2026-12-16)
 
 First release, extracted from the Ruby Spins prototype. Changes from the prototype:

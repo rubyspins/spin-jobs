@@ -1,7 +1,8 @@
 #!/usr/bin/env ruby
 # The release gate. Runs bin/check, then builds spin-jobs and its dependencies as gems,
-# installs them in an empty GEM_HOME outside any checkout and runs the examples from
-# there on CRuby and as native binaries, comparing the outputs.
+# installs them in an empty GEM_HOME outside any checkout, checks the gem ships sig/, and
+# runs the examples from there on CRuby and as native binaries (without signatures and
+# with the gem's own), comparing the outputs.
 #
 #   SPINEL_ROOT=/path/to/spinel SPINOFF_SRC=/path/to/spinoff [ROAD_SRC=/path/to/spin-road] bin/verify
 #
@@ -99,13 +100,25 @@ Dir.mktmpdir("spin-jobs-verify-") do |tmp|
   end
   puts "PASS Bundler.require and both require spellings load SpinJobs once"
 
-  # 5. The examples from the installed gems, CRuby against native.
+  # 5. The signatures ship in the gem, as the source has them.
+  sig = File.join(paths[0], "sig")
+  shipped = Dir.glob("**/*.rbs", base: sig).sort
+  die "the installed gem has no sig/*.rbs" if shipped.empty?
+  die "the gem's sig/ differs from the source's" unless shipped == Dir.glob("**/*.rbs", base: File.join(ROOT, "sig")).sort &&
+    shipped.all? { |f| File.read(File.join(sig, f)) == File.read(File.join(ROOT, "sig", f)) }
+  puts "PASS the gem ships its signatures (#{shipped.join(", ")})"
+
+  # 6. The examples from the installed gems, CRuby against native, built without signatures
+  # and with the gem's own, --strict-rbs.
   includes = paths.flat_map { |p| ["-I", File.join(p, "lib")] }
   FileUtils.cp(File.join(ROOT, "examples", "plain.rb"), app)
   ruby_out, = run([RbConfig.ruby, "plain.rb", "plain-ruby.sqlite3"], chdir: app, env: iso)
-  run([spinel, "--strict-require", *includes, "plain.rb", "-o", "plain"], chdir: app, env: iso)
+  run([spinel, "--strict-require", "--no-inline-rbs", *includes, "plain.rb", "-o", "plain"], chdir: app, env: iso)
   native_out, = run(["./plain", "plain-native.sqlite3"], chdir: app, env: iso)
   same("plain example without Road", ruby_out, native_out)
+  run([spinel, "--strict-require", "--rbs", sig, "--strict-rbs", *includes, "plain.rb", "-o", "plain-rbs"], chdir: app, env: iso)
+  rbs_out, = run(["./plain-rbs", "plain-rbs.sqlite3"], chdir: app, env: iso)
+  same("plain example with the gem's signatures", ruby_out, rbs_out)
 
   if road_src
     FileUtils.cp(File.join(ROOT, "examples", "shop.rb"), app)

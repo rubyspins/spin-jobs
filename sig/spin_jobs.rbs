@@ -1,0 +1,195 @@
+# Public signatures of SpinJobs, written by hand. They describe what the code does, not
+# what we would like it to do: Spinel builds with `--rbs sig` trust them and emit native
+# code from them, so a wrong signature here is a wrong program there. Change them with
+# the code, and run `rbs -I sig validate` and bin/check (which builds with them).
+#
+# The database is described by the methods SpinJobs calls on it (a Spinoff::Database has
+# them), and handlers, clocks and event sinks by theirs. Spinel leaves interface-typed
+# slots to its own inference.
+module SpinJobs
+  VERSION: String
+
+  TABLE: String
+  SCHEMA_VERSION: Integer
+  CORRELATION_ID_MAX_BYTES: Integer
+
+  PENDING: String
+  RUNNING: String
+  DONE: String
+  FAILED: String
+
+  # What SpinJobs needs from a database connection.
+  interface _Database
+    def transaction: (?immediate: bool) { () -> untyped } -> untyped
+    def run: (String sql) -> nil
+    def single_value: (String sql, Array[untyped] binds) -> untyped
+    def write: (String sql, Array[untyped] binds) -> Integer
+    def each_values: (String sql, Array[untyped] binds) { (Array[untyped] values) -> void } -> nil
+    def last_insert_id: () -> Integer
+  end
+
+  # A clock in whole milliseconds; SystemClock and ManualClock are two.
+  interface _Clock
+    def now_ms: () -> Integer
+  end
+
+  # A job handler: raise to fail the attempt, SpinJobs::Permanent to fail the job,
+  # SpinJobs::RetryLater to wait at least its delay.
+  interface _Handler
+    def perform: (Job job) -> untyped
+  end
+
+  # A Worker's on_event: receives the event name ("start", "done", "retry", "failed",
+  # "stale" or "unrecorded"), the job and "" or the error kind.
+  interface _EventSink
+    def call: (String event, Job job, String detail) -> untyped
+  end
+
+  # true for 1..128 bytes of [A-Za-z0-9._:-].
+  def self.valid_correlation_id?: (untyped value) -> bool
+
+  # Creates the tables when missing and upgrades an older SpinJobs schema; raises Error for
+  # a newer one.
+  def self.install: (_Database db) -> nil
+
+  class Error < StandardError
+  end
+
+  class SystemClock
+    def now_ms: () -> Integer
+  end
+
+  class ManualClock
+    @now: Integer
+
+    def initialize: (Integer now_ms) -> void
+    def now_ms: () -> Integer
+    def advance: (Integer ms) -> Integer
+  end
+
+  # Retry delays: base * 2^(attempt - 1), capped.
+  class Backoff
+    def initialize: (?Integer base_ms, ?Integer cap_ms) -> void
+    def delay_ms: (Integer attempt) -> Integer
+  end
+
+  # One claimed job, as a handler sees it.
+  class Job
+    attr_reader id: Integer
+    attr_reader key: String
+    attr_reader handler: String
+    attr_reader payload: String
+    attr_reader version: Integer
+    attr_reader attempt: Integer
+    attr_reader token: String
+    attr_reader correlation_id: String?
+
+    # "#{id}:#{attempt}"
+    attr_reader attempt_id: String
+
+    def initialize: (Integer id, String key, String handler, String payload, Integer version, Integer attempt,
+                     String token, ?String? correlation_id) -> void
+  end
+
+  # A job as an operator sees it, its payload redacted unless revealed.
+  class Info
+    attr_reader id: Integer
+    attr_reader key: String
+    attr_reader handler: String
+    attr_reader state: String
+    attr_reader attempts: Integer
+    attr_reader max_attempts: Integer
+    attr_reader run_at: Integer
+    attr_reader last_error: String?
+    attr_reader payload: String
+    attr_reader correlation_id: String?
+
+    # row is a Queue::INFO_COLUMNS row.
+    def initialize: (Array[untyped] row, bool reveal) -> void
+    def to_s: () -> String
+  end
+
+  # Enqueue, claim, finish and retry on one connection.
+  class Queue
+    INFO_COLUMNS: String
+
+    attr_reader clock: _Clock
+
+    def initialize: (_Database db, ?_Clock clock, ?Backoff backoff) -> void
+
+    # The new job's id, or nil for a duplicate key. Raises ArgumentError for max_attempts
+    # below 1 or an invalid correlation_id.
+    def enqueue: (String key, String handler, String payload, ?version: Integer, ?run_at_ms: Integer?,
+                  ?max_attempts: Integer, ?correlation_id: String?) -> Integer?
+
+    # The next due job, claimed, or nil.
+    def claim: (Integer lease_ms) -> Job?
+
+    # false when the claim is no longer this one's.
+    def finish: (Job job) -> bool
+
+    # The state written (PENDING or FAILED), or false when the claim is stale.
+    def record_failure: (Job job, String message, ?permanent: bool, ?delay_ms: Integer, ?kind: String?) -> (String | false)
+
+    # false when the job is not failed.
+    def retry_failed: (Integer id) -> bool
+    def dismiss: (Integer id, String note) -> bool
+
+    def info: (Integer id, ?reveal: bool) -> Info?
+    def list: (String state, ?Integer limit, ?reveal: bool) -> Array[Info]
+
+    # Job counts by state (String => Integer), every state listed. Declared with untyped
+    # keys and values, the Hash form Spinel builds for it, since the counts arrive through
+    # the database's row block.
+    def counts: () -> Hash[untyped, untyped]
+
+    # How many done jobs were deleted.
+    def prune_done: (Integer older_than_ms) -> Integer
+  end
+
+  # Handlers by name.
+  class Registry
+    def initialize: () -> void
+
+    # Raises ArgumentError for a name already registered.
+    def register: (String name, _Handler handler) -> self
+    def []: (String name) -> _Handler?
+    def names: () -> Array[String]
+  end
+
+  # A failure that retrying cannot fix.
+  class Permanent < StandardError
+  end
+
+  # A failure worth retrying no sooner than delay_ms from now.
+  class RetryLater < StandardError
+    attr_reader delay_ms: Integer
+
+    def initialize: (String message, Integer delay_ms) -> void
+  end
+
+  # Takes jobs from a queue and runs their handlers, one at a time.
+  class Worker
+    def initialize: (Queue queue, Registry registry, ?lease_ms: Integer, ?poll_ms: Integer, ?settle_ms: Integer,
+                     ?on_event: _EventSink?) -> void
+
+    # :idle, :busy, :done, :retry, :failed, :stale or :unrecorded.
+    def work_once: () -> Symbol
+
+    # Works until stop (or SIGTERM, if trap_term).
+    def run: (?trap_term: bool) -> nil
+
+    def stop: () -> bool
+  end
+
+  # Optional (spin_jobs/road_cli): the jobs commands on a Road::CLI.
+  module RoadCLI
+    # What register needs to open a connection for each command.
+    interface _Connector
+      def connect: () -> untyped
+    end
+
+    def self.register: (untyped cli, _Connector connector, Registry registry, ?_Clock clock, ?lease_ms: Integer,
+                        ?poll_ms: Integer, ?on_event: _EventSink?) -> untyped
+  end
+end

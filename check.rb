@@ -143,7 +143,7 @@ def dormant_and_retries
     outcomes << worker.work_once
     due = db.single_value("SELECT run_at FROM spin_jobs WHERE key = 'later'", [])
     delays << due - before
-    clock.advance(due - before)
+    clock.advance((due - before).to_i) # due is a database value: Integer for the signed build
   end
   check "attempts until exhausted", outcomes.join(","), "retry,retry,retry,failed"
   check "bounded backoff (ms)", delays[0, 3].join(","), "1000,2000,3000"
@@ -354,7 +354,7 @@ end
 
 # Raises RetryLater with a provider's wait, then Permanent.
 class ThrottledHandler
-  def initialize(wait_ms) = @wait_ms = wait_ms
+  def initialize(wait_ms) = @wait_ms = wait_ms.to_i # RetryLater takes an Integer delay
 
   def perform(job)
     raise SpinJobs::RetryLater.new("throttled", @wait_ms) if job.attempt == 1
@@ -480,7 +480,7 @@ def busy_database
   q = LockedFinish.new(db, clock, holder, nil)
   outcome = SpinJobs::Worker.new(q, registry, settle_ms: 100).work_once
   holder.run("COMMIT")
-  state = SpinJobs::Queue.new(db, clock).info(db.single_value("SELECT id FROM spin_jobs WHERE key = 'b3'", [])).state
+  state = SpinJobs::Queue.new(db, clock).info(db.single_value("SELECT id FROM spin_jobs WHERE key = 'b3'", []).to_i).state
   check "a finish busy past settle_ms is left to the lease", "#{outcome} #{state} runs=#{handler.runs}",
         "unrecorded running runs=2"
   db.close
