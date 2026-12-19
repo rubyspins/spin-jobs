@@ -1,0 +1,13 @@
+# Removes AI tools' attribution lines from pull request descriptions. The workflow lives in
+# rubyspins/.github. Pull requests from forks are skipped: their token can't edit them.
+name: Strip AI attribution
+on:
+  pull_request:
+    types: [opened, edited, reopened]
+permissions: {}
+jobs:
+  strip:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      pull-requests: write
+    uses: rubyspins/.github/.github/workflows/strip-ai-attribution.yml@main
