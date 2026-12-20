@@ -803,7 +803,22 @@ newer_schema
 correlation_and_attempts
 v1_migration_legacy_jobs_and_rollback
 concurrent_workers_correlation
+def worker_drain
+  db = setup(fresh("drain"))
+  clock = SpinJobs::ManualClock.new(START)
+  q = SpinJobs::Queue.new(db, clock)
+  reg = SpinJobs::Registry.new.register("echo", LogHandler.new(db, "drain"))
+  w = SpinJobs::Worker.new(q, reg, lease_ms: 30_000, poll_ms: 0)
+  check "drain: idle returns 0", w.drain(5), 0
+  4.times { |i| q.enqueue("d-#{i}", "echo", i.to_s) }
+  check "drain: stops at limit", w.drain(2), 2
+  check "drain: runs remaining and stops on idle", w.drain(10), 2
+  check "drain: ran all four", db.single_value("SELECT count(*) FROM work_log", []), 4
+  db.close
+end
+
 claim_order_and_plan
 enqueue_many_jobs
+worker_drain
 puts $failures.zero? ? "all checks pass" : "#{$failures} checks failed"
 exit($failures.zero? ? 0 : 1)

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `Worker#drain(limit = 10)` runs up to `limit` due jobs, stopping on `:idle` or `:busy`,
+  and returns how many ran.
 - `Queue#enqueue_many(handler, keys, payloads, ...)` adds many jobs in a few
   multi-row statements, skipping existing keys, and returns how many it added.
 - `Queue#claim` finds the next job with two `LIMIT 1` index seeks instead of sorting every

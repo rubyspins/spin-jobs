@@ -188,6 +188,9 @@ module SpinJobs
     # :idle, :busy, :done, :retry, :failed, :stale or :unrecorded.
     def work_once: () -> Symbol
 
+    # Runs up to limit due jobs, stopping on :idle or :busy; returns how many ran.
+    def drain: (?Integer limit) -> Integer
+
     # Works until stop (or SIGTERM, if trap_term).
     def run: (?trap_term: bool) -> nil
 

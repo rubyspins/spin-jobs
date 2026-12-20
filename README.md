@@ -23,6 +23,9 @@ registry = SpinJobs::Registry.new.register("confirm", ConfirmHandler.new)
 SpinJobs::Worker.new(SpinJobs::Queue.new(worker_db), registry).run   # until SIGTERM
 ```
 
+Inside a periodic supervisor pass (such as `Road::Server#every`), `worker.drain(10)` runs
+up to that many due jobs, stops on `:idle` or `:busy`, and returns how many ran.
+
 To add many jobs at once, such as one per recipient, `jobs.enqueue_many("push", keys,
 payloads)` takes the same options as `enqueue`, inserts the jobs in a few statements and
 returns how many were new.
