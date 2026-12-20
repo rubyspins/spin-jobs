@@ -113,6 +113,12 @@ module SpinJobs
   class Queue
     INFO_COLUMNS: String
     NEXT_DUE: String
+    BATCH: Integer
+    INSERT_HEAD: String
+    INSERT_ROW: String
+    INSERT_TAIL: String
+    INSERT_ONE: String
+    INSERT_BATCH: String
 
     attr_reader clock: _Clock
 
@@ -122,6 +128,11 @@ module SpinJobs
     # below 1 or an invalid correlation_id.
     def enqueue: (String key, String handler, String payload, ?version: Integer, ?run_at_ms: Integer?,
                   ?max_attempts: Integer, ?correlation_id: String?) -> Integer?
+
+    # How many jobs were added; keys that exist are skipped. Raises ArgumentError when keys
+    # and payloads differ in length, and as enqueue does for its options.
+    def enqueue_many: (String handler, Array[String] keys, Array[String] payloads, ?version: Integer,
+                       ?run_at_ms: Integer?, ?max_attempts: Integer, ?correlation_id: String?) -> Integer
 
     # The next due job, claimed, or nil.
     def claim: (Integer lease_ms) -> Job?

@@ -176,6 +176,14 @@ module SpinJobs
   # enqueue inside the app's transaction to commit both together.
   class Queue
     INFO_COLUMNS = "id, key, handler, state, attempts, max_attempts, run_at, last_error, payload, last_error_kind, correlation_id"
+    # Rows per INSERT statement in enqueue_many.
+    BATCH = 32
+    INSERT_HEAD = "INSERT INTO spin_jobs (key, handler, payload, payload_version, state, run_at, max_attempts, " \
+                  "created_at, updated_at, correlation_id) VALUES "
+    INSERT_ROW = "(?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)"
+    INSERT_TAIL = " ON CONFLICT (key) DO NOTHING"
+    INSERT_ONE = "#{INSERT_HEAD}#{INSERT_ROW}#{INSERT_TAIL}"
+    INSERT_BATCH = "#{INSERT_HEAD}#{Array.new(BATCH, INSERT_ROW).join(", ")}#{INSERT_TAIL}"
     # The next due job's candidates: the earliest due pending job and the earliest running
     # job whose lease expired, by (run_at, id). Each side is one LIMIT 1 seek on spin_jobs_due,
     # so claiming never sorts every due job; claim takes the earlier of the two rows.
@@ -198,18 +206,40 @@ module SpinJobs
     # ASCII identifier (for example an HTTP X-Request-Id), stored independently of payload
     # and deduplication key. Inside a caller's transaction it commits or rolls back with it.
     def enqueue(key, handler, payload, version: 1, run_at_ms: nil, max_attempts: 5, correlation_id: nil)
-      raise ArgumentError, "max_attempts must be at least 1" if max_attempts < 1
-      if !correlation_id.nil? && !SpinJobs.valid_correlation_id?(correlation_id)
-        raise ArgumentError, "invalid correlation_id: #{correlation_id.inspect}"
-      end
+      check_options(max_attempts, correlation_id)
       now = @clock.now_ms
       due = run_at_ms.nil? ? now : run_at_ms
-      changed = @db.write(
-        "INSERT INTO spin_jobs (key, handler, payload, payload_version, state, run_at, max_attempts, created_at, updated_at, correlation_id) " \
-        "VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?) ON CONFLICT (key) DO NOTHING",
-        [key, handler, payload, version, due, max_attempts, now, now, correlation_id]
-      )
+      changed = @db.write(INSERT_ONE, [key, handler, payload, version, due, max_attempts, now, now, correlation_id])
       changed == 1 ? @db.last_insert_id : nil
+    end
+
+    # Adds one job per key, payloads[i] for keys[i], all with handler and the same options,
+    # skipping keys that exist. Returns how many were added. Cheaper than enqueue per job:
+    # BATCH rows per statement, in one transaction (a savepoint inside the caller's).
+    def enqueue_many(handler, keys, payloads, version: 1, run_at_ms: nil, max_attempts: 5, correlation_id: nil)
+      raise ArgumentError, "#{keys.length} keys but #{payloads.length} payloads" if keys.length != payloads.length
+      check_options(max_attempts, correlation_id)
+      now = @clock.now_ms
+      due = run_at_ms.nil? ? now : run_at_ms
+      count = keys.length
+      added = 0
+      @db.transaction do
+        i = 0
+        while count - i >= BATCH
+          binds = []
+          stop = i + BATCH
+          while i < stop
+            binds.concat([keys[i], handler, payloads[i], version, due, max_attempts, now, now, correlation_id])
+            i += 1
+          end
+          added += @db.write(INSERT_BATCH, binds)
+        end
+        while i < count
+          added += @db.write(INSERT_ONE, [keys[i], handler, payloads[i], version, due, max_attempts, now, now, correlation_id])
+          i += 1
+        end
+      end
+      added
     end
 
     # Claims the next due job in one short IMMEDIATE transaction and returns it, or nil.
@@ -338,6 +368,13 @@ module SpinJobs
     end
 
     private
+
+    def check_options(max_attempts, correlation_id)
+      raise ArgumentError, "max_attempts must be at least 1" if max_attempts < 1
+      if !correlation_id.nil? && !SpinJobs.valid_correlation_id?(correlation_id)
+        raise ArgumentError, "invalid correlation_id: #{correlation_id.inspect}"
+      end
+    end
 
     # Unique enough across processes and claims: pid, time, a per-queue counter, randomness.
     def next_token(now)

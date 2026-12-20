@@ -687,6 +687,61 @@ def concurrent_workers_correlation
   db.close
 end
 
+# enqueue_many: BATCH-row statements plus a remainder, skipping keys that exist.
+def enqueue_many_jobs
+  db = setup(fresh("enqueue_many"))
+  q = SpinJobs::Queue.new(db, SpinJobs::ManualClock.new(START))
+  q.enqueue("push-1-5", "push", "old")
+  keys = []
+  payloads = []
+  n = 0
+  while n < SpinJobs::Queue::BATCH * 2 + 6
+    keys << "push-1-#{n}"
+    payloads << "message:1:#{n}"
+    n += 1
+  end
+  keys << "push-1-0" # a repeat inside the list
+  payloads << "again"
+  added = q.enqueue_many("push", keys, payloads, run_at_ms: START + 10, max_attempts: 4, correlation_id: "req-1")
+  check "enqueue_many adds each new key once", "added=#{added} pending=#{q.counts["pending"]}", "added=69 pending=70"
+  check "an existing key keeps its job", q.info(1, reveal: true).payload, "old"
+  last = q.list("pending", 100, reveal: true)[69]
+  check "every job gets the options", last.to_s,
+        "#70 push-1-69 push pending attempts=0/4 run_at=#{START + 10} error=- payload=message:1:69 correlation_id=req-1"
+  ids_in_order = true
+  prev = 0
+  q.list("pending", 100).each do |info|
+    next if info.key == "push-1-5"
+    ids_in_order = false if info.id <= prev
+    prev = info.id
+  end
+  check "jobs keep the list's order", ids_in_order, true
+  check "nothing to add", q.enqueue_many("push", [], []), 0
+
+  begin
+    db.transaction do
+      q.enqueue_many("push", ["push-2-0", "push-2-1"], ["a", "b"])
+      raise Rollback, "message not saved"
+    end
+  rescue Rollback
+    nil
+  end
+  check "a rollback takes the batch with it", q.counts["pending"], 70
+  errors = []
+  begin
+    q.enqueue_many("push", ["push-3-0"], [])
+  rescue ArgumentError => e
+    errors << e.message
+  end
+  begin
+    q.enqueue_many("push", ["push-3-0"], ["a"], max_attempts: 0)
+  rescue ArgumentError => e
+    errors << e.message
+  end
+  check "bad arguments are refused", errors.join("; "), "1 keys but 0 payloads; max_attempts must be at least 1"
+  db.close
+end
+
 # claim picks the earliest due job by (run_at, id), whether pending or holding an expired
 # lease, after failing expired leases with no attempts left; each candidate is one index seek.
 def claim_order_and_plan
@@ -749,5 +804,6 @@ correlation_and_attempts
 v1_migration_legacy_jobs_and_rollback
 concurrent_workers_correlation
 claim_order_and_plan
+enqueue_many_jobs
 puts $failures.zero? ? "all checks pass" : "#{$failures} checks failed"
 exit($failures.zero? ? 0 : 1)
