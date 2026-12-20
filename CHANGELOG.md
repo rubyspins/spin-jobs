@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `Queue#enqueue_many(handler, keys, payloads, ...)` adds many jobs in a few
+  multi-row statements, skipping existing keys, and returns how many it added.
+- `Queue#claim` finds the next job with two `LIMIT 1` index seeks instead of sorting every
+  due job inside its write transaction. The order is unchanged: by `run_at`, then `id`.
 - RBS signatures for the public API in `sig/spin_jobs.rbs`, shipped in the gem. CI
   validates them with `rbs`, and `bin/check` also builds the checks (and the shop example)
   with them under Spinel's `--strict-rbs` and `-DSP_RBS_CHECK`, compared with CRuby byte

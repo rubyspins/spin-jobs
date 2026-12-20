@@ -687,6 +687,107 @@ def concurrent_workers_correlation
   db.close
 end
 
+# enqueue_many: BATCH-row statements plus a remainder, skipping keys that exist.
+def enqueue_many_jobs
+  db = setup(fresh("enqueue_many"))
+  q = SpinJobs::Queue.new(db, SpinJobs::ManualClock.new(START))
+  q.enqueue("push-1-5", "push", "old")
+  keys = []
+  payloads = []
+  n = 0
+  while n < SpinJobs::Queue::BATCH * 2 + 6
+    keys << "push-1-#{n}"
+    payloads << "message:1:#{n}"
+    n += 1
+  end
+  keys << "push-1-0" # a repeat inside the list
+  payloads << "again"
+  added = q.enqueue_many("push", keys, payloads, run_at_ms: START + 10, max_attempts: 4, correlation_id: "req-1")
+  check "enqueue_many adds each new key once", "added=#{added} pending=#{q.counts["pending"]}", "added=69 pending=70"
+  check "an existing key keeps its job", q.info(1, reveal: true).payload, "old"
+  last = q.list("pending", 100, reveal: true)[69]
+  check "every job gets the options", last.to_s,
+        "#70 push-1-69 push pending attempts=0/4 run_at=#{START + 10} error=- payload=message:1:69 correlation_id=req-1"
+  ids_in_order = true
+  prev = 0
+  q.list("pending", 100).each do |info|
+    next if info.key == "push-1-5"
+    ids_in_order = false if info.id <= prev
+    prev = info.id
+  end
+  check "jobs keep the list's order", ids_in_order, true
+  check "nothing to add", q.enqueue_many("push", [], []), 0
+
+  begin
+    db.transaction do
+      q.enqueue_many("push", ["push-2-0", "push-2-1"], ["a", "b"])
+      raise Rollback, "message not saved"
+    end
+  rescue Rollback
+    nil
+  end
+  check "a rollback takes the batch with it", q.counts["pending"], 70
+  errors = []
+  begin
+    q.enqueue_many("push", ["push-3-0"], [])
+  rescue ArgumentError => e
+    errors << e.message
+  end
+  begin
+    q.enqueue_many("push", ["push-3-0"], ["a"], max_attempts: 0)
+  rescue ArgumentError => e
+    errors << e.message
+  end
+  check "bad arguments are refused", errors.join("; "), "1 keys but 0 payloads; max_attempts must be at least 1"
+  db.close
+end
+
+# claim picks the earliest due job by (run_at, id), whether pending or holding an expired
+# lease, after failing expired leases with no attempts left; each candidate is one index seek.
+def claim_order_and_plan
+  db = setup(fresh("claim_order"))
+  clock = SpinJobs::ManualClock.new(START)
+  q = SpinJobs::Queue.new(db, clock)
+  spent = q.enqueue("stale-spent", "h", "", run_at_ms: START - 400, max_attempts: 1)
+  q.enqueue("stale-early", "h", "", run_at_ms: START - 300)
+  first = q.claim(100)
+  second = q.claim(100)
+  check "claims by run_at", "#{first.key},#{second.key}", "stale-spent,stale-early"
+  q.enqueue("pending-mid", "h", "", run_at_ms: START - 200)
+  q.enqueue("pending-tie", "h", "", run_at_ms: START - 300) # stale-early's run_at, higher id
+  q.enqueue("pending-late", "h", "", run_at_ms: START - 100)
+  q.enqueue("pending-future", "h", "", run_at_ms: START + 1000)
+  clock.advance(100) # both leases end now
+  order = []
+  loop do
+    job = q.claim(60_000)
+    break if job.nil?
+    order << job.key
+  end
+  check "expired leases and pending jobs by run_at, then id", order.join(","),
+        "stale-early,pending-tie,pending-mid,pending-late"
+  check "an expired lease with no attempts left fails instead", q.info(spent).to_s,
+        "##{spent} stale-spent h failed attempts=1/1 run_at=#{START - 400} " \
+        "error=lease expired after the last attempt payload=[redacted 0 bytes]"
+
+  check "next due job: two index seeks, no sort", query_plan(db, SpinJobs::Queue::NEXT_DUE), "seeks=2 sorts=0"
+  # The single query claim used before: the same check sees its sort.
+  check "an OR over both states sorts", query_plan(db, "SELECT id FROM spin_jobs WHERE (state = 'pending' AND run_at <= ?) " \
+        "OR (state = 'running' AND lease_until <= ?) ORDER BY run_at, id LIMIT 1"), "seeks=2 sorts=1"
+  db.close
+end
+
+def query_plan(db, sql)
+  seeks = 0
+  sorts = 0
+  db.each_values("EXPLAIN QUERY PLAN #{sql}", [START, START]) do |r|
+    line = r[3].to_s
+    seeks += 1 if line.include?("SEARCH") && line.include?("spin_jobs_due")
+    sorts += 1 if line.include?("TEMP B-TREE")
+  end
+  "seeks=#{seeks} sorts=#{sorts}"
+end
+
 schema_and_enqueue
 dormant_and_retries
 stale_tokens
@@ -702,5 +803,7 @@ newer_schema
 correlation_and_attempts
 v1_migration_legacy_jobs_and_rollback
 concurrent_workers_correlation
+claim_order_and_plan
+enqueue_many_jobs
 puts $failures.zero? ? "all checks pass" : "#{$failures} checks failed"
 exit($failures.zero? ? 0 : 1)
