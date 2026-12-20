@@ -112,6 +112,7 @@ module SpinJobs
   # Enqueue, claim, finish and retry on one connection.
   class Queue
     INFO_COLUMNS: String
+    NEXT_DUE: String
 
     attr_reader clock: _Clock
 

@@ -176,6 +176,13 @@ module SpinJobs
   # enqueue inside the app's transaction to commit both together.
   class Queue
     INFO_COLUMNS = "id, key, handler, state, attempts, max_attempts, run_at, last_error, payload, last_error_kind, correlation_id"
+    # The next due job's candidates: the earliest due pending job and the earliest running
+    # job whose lease expired, by (run_at, id). Each side is one LIMIT 1 seek on spin_jobs_due,
+    # so claiming never sorts every due job; claim takes the earlier of the two rows.
+    NEXT_DUE = "SELECT id, run_at FROM (SELECT id, run_at FROM spin_jobs WHERE state = 'pending' AND run_at <= ? " \
+               "ORDER BY run_at, id LIMIT 1) " \
+               "UNION ALL SELECT id, run_at FROM (SELECT id, run_at FROM spin_jobs WHERE state = 'running' AND lease_until <= ? " \
+               "ORDER BY run_at, id LIMIT 1)"
 
     attr_reader :clock
 
@@ -221,11 +228,15 @@ module SpinJobs
           "WHERE state = 'running' AND lease_until <= ? AND attempts >= max_attempts",
           [now, now]
         )
-        id = @db.single_value(
-          "SELECT id FROM spin_jobs WHERE (state = 'pending' AND run_at <= ?) OR (state = 'running' AND lease_until <= ?) " \
-          "ORDER BY run_at, id LIMIT 1",
-          [now, now]
-        )
+        id = nil
+        best_run_at = 0
+        @db.each_values(NEXT_DUE, [now, now]) do |r|
+          run_at = r[1].to_i
+          if id.nil? || run_at < best_run_at || (run_at == best_run_at && r[0].to_i < id)
+            id = r[0].to_i
+            best_run_at = run_at
+          end
+        end
         unless id.nil?
           @db.write(
             "UPDATE spin_jobs SET state = 'running', attempts = attempts + 1, lease_token = ?, lease_until = ?, updated_at = ? " \
