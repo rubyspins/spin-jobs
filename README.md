@@ -23,6 +23,10 @@ registry = SpinJobs::Registry.new.register("confirm", ConfirmHandler.new)
 SpinJobs::Worker.new(SpinJobs::Queue.new(worker_db), registry).run   # until SIGTERM
 ```
 
+To add many jobs at once, such as one per recipient, `jobs.enqueue_many("push", keys,
+payloads)` takes the same options as `enqueue`, inserts the jobs in a few statements and
+returns how many were new.
+
 A handler is any object with `perform(job)`. Returning means done. Raising fails the
 attempt, which runs again after a backoff (1 s, 2 s, 4 s … up to 5 min), up to
 `max_attempts` (default 5). Raise `SpinJobs::Permanent` to fail the job at once, or
@@ -40,7 +44,8 @@ with operator commands on [Spin Road](https://github.com/rubyspins/spin-road)'s 
   retried request queues nothing new.
 - **The database is not locked while a handler runs.** A worker claims a job in a short
   transaction with a lease, runs the handler outside it, then finishes with the claim's
-  token. A stale token cannot finish or fail a job.
+  token. A stale token cannot finish or fail a job. Claiming looks up two index entries
+  (the next pending job, the next expired lease), so a long backlog doesn't slow it.
 - **A busy database does not stop the worker.** A busy claim is polled again. A busy
   write after the handler is retried for `settle_ms` (default 30 s), and the handler is
   never run again in place.
