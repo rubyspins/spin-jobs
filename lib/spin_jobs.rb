@@ -473,6 +473,17 @@ module SpinJobs
       outcome
     end
 
+    # Claims and runs up to limit due jobs, stopping on :idle or :busy. Returns how many ran.
+    def drain(limit = 10)
+      ran = 0
+      limit.times do
+        outcome = work_once
+        break if outcome == :idle || outcome == :busy
+        ran += 1
+      end
+      ran
+    end
+
     # Works until stop (or SIGTERM, if trap_term), sleeping poll_ms when nothing is due.
     # A job already running when asked to stop finishes first.
     def run(trap_term: true)
