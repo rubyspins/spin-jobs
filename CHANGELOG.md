@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-21)
 
 - `Worker#drain(limit = 10)` runs up to `limit` due jobs, stopping on `:idle` or `:busy`,
   and returns how many ran.
