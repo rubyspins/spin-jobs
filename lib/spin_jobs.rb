@@ -306,7 +306,7 @@ module SpinJobs
       max = @db.single_value("SELECT max_attempts FROM spin_jobs WHERE id = ?", [job.id])
       final = permanent || attempts >= max
       state = final ? FAILED : PENDING
-      wait = @backoff.delay_ms(attempts)
+      wait = @backoff.delay_ms(Integer(attempts))
       wait = delay_ms if delay_ms > wait
       due = final ? now : now + wait
       changed = @db.write(

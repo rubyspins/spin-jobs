@@ -14,7 +14,7 @@ concurrency:
 permissions:
   contents: read
 env:
-  SPINEL_REV: 4179478788f298873e8206d07c503f664bd90723
+  SPINEL_REV: 05410f9c459c00cb98c62a356762c23bf4b840e0
   SPINOFF_REF: v0.9.0
   ROAD_REF: v0.7.0
 jobs:
