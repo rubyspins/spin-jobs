@@ -27,7 +27,7 @@ jobs:
       TITLE: "" # release title prefix; empty means the gem name
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: refs/tags/${{ env.TAG }}
           fetch-depth: 0

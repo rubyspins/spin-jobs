@@ -25,7 +25,7 @@ jobs:
       matrix:
         ruby: ["3.3", "3.4", "4.0"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: ${{ matrix.ruby }}
@@ -46,7 +46,7 @@ jobs:
       SPINOFF_SRC: ${{ github.workspace }}/../spinoff
       ROAD_SRC: ${{ github.workspace }}/../spin-road
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libssl-dev
       - uses: ruby/setup-ruby@v1
@@ -54,7 +54,7 @@ jobs:
           ruby-version: "4.0"
       - run: gem install --no-document sqlite3
       - id: cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.SPINEL_ROOT }}
           key: spinel-${{ matrix.os }}-${{ env.SPINEL_REV }}
@@ -77,7 +77,7 @@ jobs:
       - run: bin/verify
       - run: git diff --check
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: check-${{ matrix.os }}
           path: |
