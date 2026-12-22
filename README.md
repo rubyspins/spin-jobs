@@ -1,6 +1,6 @@
 # SpinJobs
 
-Durable background jobs in your app's own SQLite database, through
+Durable background jobs in your app's own SQLite or PostgreSQL database, through
 [spin-off](https://github.com/rubyspins/spinoff). The same code runs on CRuby and compiles
 to a native binary with [Spinel](https://github.com/matz/spinel).
 
@@ -64,7 +64,7 @@ with operator commands on [Spin Road](https://github.com/rubyspins/spin-road)'s 
 - No heartbeat: a handler that overruns its lease is not interrupted and may run twice.
 - A key stays unique until `prune_done` deletes its done job. After that the same key
   can be enqueued again.
-- No priorities, cron, threads, dashboard or databases other than SQLite.
+- No priorities, cron, threads, dashboard or databases other than SQLite and PostgreSQL.
 
 ## Operating
 

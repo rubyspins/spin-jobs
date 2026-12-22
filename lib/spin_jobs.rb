@@ -1,4 +1,4 @@
-# SpinJobs: durable jobs in the app's own SQLite database, through spin-off (>= 0.8).
+# SpinJobs: durable jobs in the app's own SQLite or PostgreSQL database, through spin-off.
 # Runs on CRuby and as a Spinel native binary.
 #
 #   SpinJobs.install(db)                        # once, e.g. from a migration
@@ -57,21 +57,21 @@ module SpinJobs
       db.run(<<~SQL)
         CREATE TABLE IF NOT EXISTS spin_jobs_schema (version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS spin_jobs (
-          id INTEGER PRIMARY KEY,
+          #{db.dialect.name == "postgres" ? db.dialect.primary_key_sql(:id) : "id INTEGER PRIMARY KEY"},
           key TEXT NOT NULL UNIQUE,
           handler TEXT NOT NULL,
           payload TEXT NOT NULL,
           payload_version INTEGER NOT NULL,
           state TEXT NOT NULL CHECK (state IN ('pending', 'running', 'done', 'failed')),
-          run_at INTEGER NOT NULL,
+          run_at BIGINT NOT NULL,
           attempts INTEGER NOT NULL DEFAULT 0,
           max_attempts INTEGER NOT NULL,
           lease_token TEXT,
-          lease_until INTEGER,
+          lease_until BIGINT,
           last_error TEXT,
           last_error_kind TEXT,
-          created_at INTEGER NOT NULL,
-          updated_at INTEGER NOT NULL,
+          created_at BIGINT NOT NULL,
+          updated_at BIGINT NOT NULL,
           correlation_id TEXT
         );
         CREATE INDEX IF NOT EXISTS spin_jobs_due ON spin_jobs (state, run_at, id);
@@ -81,8 +81,7 @@ module SpinJobs
         db.write("INSERT INTO spin_jobs_schema (version) VALUES (?)", [SCHEMA_VERSION])
       elsif version < SCHEMA_VERSION
         if version < 2
-          has_col = false
-          db.each_values("PRAGMA table_info(spin_jobs)", []) { |r| has_col = true if r[1] == "correlation_id" }
+          has_col = db.dialect.table_columns(db, "spin_jobs").any? { |column| column["name"] == "correlation_id" }
           db.run("ALTER TABLE spin_jobs ADD COLUMN correlation_id TEXT") unless has_col
         end
         db.write("INSERT INTO spin_jobs_schema (version) VALUES (?)", [SCHEMA_VERSION])
@@ -192,10 +191,17 @@ module SpinJobs
                "UNION ALL SELECT id, run_at FROM (SELECT id, run_at FROM spin_jobs WHERE state = 'running' AND lease_until <= ? " \
                "ORDER BY run_at, id LIMIT 1)"
 
+    # PostgreSQL has many writers at once, so workers there pass over a job another one is claiming.
+    CLAIM_SKIPPING = "UPDATE spin_jobs SET state = 'running', attempts = attempts + 1, lease_token = ?, lease_until = ?, updated_at = ? " \
+                     "WHERE id = (SELECT id FROM spin_jobs WHERE (state = 'pending' AND run_at <= ?) OR (state = 'running' AND lease_until <= ?) " \
+                     "ORDER BY run_at, id LIMIT 1 FOR UPDATE SKIP LOCKED) " \
+                     "RETURNING id, key, handler, payload, payload_version, attempts, correlation_id"
+
     attr_reader :clock
 
     def initialize(db, clock = SystemClock.new, backoff = Backoff.new)
       @db = db
+      @postgres = db.dialect.name == "postgres"
       @clock = clock
       @backoff = backoff
       @serial = 0
@@ -209,8 +215,8 @@ module SpinJobs
       check_options(max_attempts, correlation_id)
       now = @clock.now_ms
       due = run_at_ms.nil? ? now : run_at_ms
-      changed = @db.write(INSERT_ONE, [key, handler, payload, version, due, max_attempts, now, now, correlation_id])
-      changed == 1 ? @db.last_insert_id : nil
+      id = @db.single_value("#{INSERT_ONE} RETURNING id", [key, handler, payload, version, due, max_attempts, now, now, correlation_id])
+      id.nil? ? nil : id.to_i
     end
 
     # Adds one job per key, payloads[i] for keys[i], all with handler and the same options,
@@ -258,6 +264,12 @@ module SpinJobs
           "WHERE state = 'running' AND lease_until <= ? AND attempts >= max_attempts",
           [now, now]
         )
+        if @postgres
+          @db.each_values(CLAIM_SKIPPING, [token, now + lease_ms, now, now, now]) do |r|
+            job = Job.new(r[0].to_i, r[1], r[2], r[3], r[4].to_i, r[5].to_i, token, r[6])
+          end
+          next
+        end
         id = nil
         best_run_at = 0
         @db.each_values(NEXT_DUE, [now, now]) do |r|
