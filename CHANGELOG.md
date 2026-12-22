@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- PostgreSQL, through `Spinoff.postgres`. Workers claim different jobs at the same time there
+  (`FOR UPDATE SKIP LOCKED`). Needs the spin-off release after 0.11.0.
+
 ## 0.2.0 (2026-12-21)
 
 - `Worker#drain(limit = 10)` runs up to `limit` due jobs, stopping on `:idle` or `:busy`,
