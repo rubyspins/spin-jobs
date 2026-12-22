@@ -69,6 +69,8 @@ module SpinJobs
 
   # Retry delays: base * 2^(attempt - 1), capped.
   class Backoff
+    @base: Integer
+    @cap: Integer
     def initialize: (?Integer base_ms, ?Integer cap_ms) -> void
     def delay_ms: (Integer attempt) -> Integer
   end

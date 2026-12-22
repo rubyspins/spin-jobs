@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Declare the retry delay and cap as Integers in RBS so the shop example builds
+  under strict type checking with newer Spinel revisions.
+
 ## 0.2.0 (2026-12-21)
 
 - `Worker#drain(limit = 10)` runs up to `limit` due jobs, stopping on `:idle` or `:busy`,
