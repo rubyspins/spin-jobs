@@ -4,6 +4,7 @@
 
 - PostgreSQL, through `Spinoff.postgres`. Workers claim different jobs at the same time there
   (`FOR UPDATE SKIP LOCKED`). Needs the spin-off release after 0.11.0.
+- Needs spin-off 0.9.0, and SQLite 3.35 (2021) for `RETURNING`.
 
 ## 0.2.0 (2026-12-21)
 
