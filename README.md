@@ -23,6 +23,8 @@ registry = SpinJobs::Registry.new.register("confirm", ConfirmHandler.new)
 SpinJobs::Worker.new(SpinJobs::Queue.new(worker_db), registry).run   # until SIGTERM
 ```
 
+`db` is a `Spinoff.sqlite` connection, or a `Spinoff.postgres` one with spin-off 0.12.0 or later.
+
 Inside a periodic supervisor pass (such as `Road::Server#every`), `worker.drain(10)` runs
 up to that many due jobs, stops on `:idle` or `:busy`, and returns how many ran.
 
@@ -128,6 +130,7 @@ handlers, clocks and `on_event:` by theirs, since spin-off ships no signatures y
 
 CRuby 3.3, 3.4 and 4.0. Native CI runs on macOS 15 arm64 and Ubuntu 24.04 amd64
 with the [pinned Spinel revision](.github/workflows/ci.yml), spin-off 0.9.0 and Spin Road 0.7.0.
+The queue also runs on PostgreSQL 16 there, with spin-off 0.12.0 (`bin/check_postgres`).
 
 ```sh
 SPINEL_ROOT=… SPINOFF_SRC=… ROAD_SRC=… bin/verify

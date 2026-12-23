@@ -3,7 +3,7 @@ require_relative "lib/spin_jobs/version"
 Gem::Specification.new do |s|
   s.name = "spin-jobs"
   s.version = SpinJobs::VERSION
-  s.summary = "Durable background jobs in the app's own SQLite database, for CRuby and Spinel"
+  s.summary = "Durable background jobs in the app's own SQLite or PostgreSQL database, for CRuby and Spinel"
   s.description = "A job queue on spin-off. Enqueue in the app's transaction, run jobs in a " \
                   "worker process, at least once. Compiles natively with Spinel."
   s.authors = ["SpinJobs contributors"]
