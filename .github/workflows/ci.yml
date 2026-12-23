@@ -3,6 +3,7 @@
 #         signatures and with sig/ under --strict-rbs and SP_RBS_CHECK, byte for byte),
 #         then the built gems installed in an empty GEM_HOME and the examples run from
 #         there on both runtimes. Spinel is the revision Road pins, built once per image.
+# postgres: bin/check_postgres, the queue on PostgreSQL on both runtimes.
 name: CI
 on:
   pull_request:
@@ -85,3 +86,45 @@ jobs:
             build/*.log
             build/*.diff
           retention-days: 90
+
+  postgres:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: spinjobs
+          POSTGRES_PASSWORD: spinjobs
+          POSTGRES_DB: spinjobs_check
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      LANG: en_US.UTF-8
+      SPINEL_ROOT: ${{ github.workspace }}/.spinel
+      SPINOFF_PG_REF: v0.12.0 # the first with everything this needs
+      SPIN_JOBS_PG_URL: postgres://spinjobs:spinjobs@127.0.0.1:5432/spinjobs_check
+    steps:
+      - uses: actions/checkout@v6
+      - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libssl-dev libpq-dev
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+      - run: gem install --no-document sqlite3 pg
+      - id: cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.SPINEL_ROOT }}
+          key: spinel-ubuntu-24.04-${{ env.SPINEL_REV }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --filter=blob:none https://github.com/rubyspins/spinel.git "$SPINEL_ROOT"
+          git -C "$SPINEL_ROOT" checkout --detach "$SPINEL_REV"
+          make -C "$SPINEL_ROOT" deps
+          make -C "$SPINEL_ROOT" -j4
+      - run: git clone --depth 1 --branch "$SPINOFF_PG_REF" https://github.com/rubyspins/spinoff.git ../spinoff
+      - run: SPINOFF_LIB="$PWD/../spinoff/lib" bin/check_postgres

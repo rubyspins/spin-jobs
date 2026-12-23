@@ -1,0 +1,22 @@
+#!/bin/sh
+# Runs check_postgres.rb on CRuby and as a native binary, and compares the two.
+#
+#   SPIN_JOBS_PG_URL=postgres://localhost/spin_jobs_check SPINEL_ROOT=/path/to/spinel \
+#     SPINOFF_LIB=/path/to/spinoff/lib bin/check_postgres
+#
+# It drops and creates its own tables there. SPINOFF_LIB: spin-off v0.12.0 or later.
+set -eu
+cd "$(dirname "$0")/.."
+: "${SPIN_JOBS_PG_URL:?set SPIN_JOBS_PG_URL to an empty PostgreSQL database}"
+: "${SPINEL_ROOT:?set SPINEL_ROOT to a built Spinel checkout}"
+: "${SPINOFF_LIB:?set SPINOFF_LIB to the lib directory of spin-off v0.12.0 or later}"
+export LANG="${LANG:-en_US.UTF-8}"
+mkdir -p build
+status=0
+ruby -I "$SPINOFF_LIB" check_postgres.rb "$SPIN_JOBS_PG_URL" > build/postgres-ruby.txt 2> build/postgres-ruby.err || status=1
+cat build/postgres-ruby.txt
+"$SPINEL_ROOT/bin/spinel" --strict-require --rbs sig --strict-rbs -I lib -I "$SPINOFF_LIB" check_postgres.rb \
+  -o build/check-postgres > build/check-postgres.build.log 2>&1 || { tail -n 5 build/check-postgres.build.log; exit 1; }
+build/check-postgres "$SPIN_JOBS_PG_URL" > build/postgres-native.txt 2> build/postgres-native.err || status=1
+if diff build/postgres-ruby.txt build/postgres-native.txt; then echo "native: the same"; else status=1; fi
+exit $status
