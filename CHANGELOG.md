@@ -5,7 +5,7 @@
 - Declare the retry delay and cap as Integers in RBS so the shop example builds
   under strict type checking with newer Spinel revisions.
 - PostgreSQL, through `Spinoff.postgres`. Workers claim different jobs at the same time there
-  (`FOR UPDATE SKIP LOCKED`). Needs the spin-off release after 0.11.0.
+  (`FOR UPDATE SKIP LOCKED`). Needs spin-off 0.12.0.
 - Needs spin-off 0.9.0, and SQLite 3.35 (2021) for `RETURNING`.
 
 ## 0.2.0 (2026-12-21)
