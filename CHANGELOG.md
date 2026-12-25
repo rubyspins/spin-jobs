@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1 (2026-12-25)
+
+- Checked on rubyspins/spinel `7783a8c658`, which has upstream Spinel's latest changes. The code is unchanged.
+
 ## 0.3.0 (2026-12-23)
 
 - PostgreSQL, through `Spinoff.postgres`. Workers claim different jobs at the same time there
