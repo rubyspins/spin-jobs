@@ -215,6 +215,18 @@ module SpinJobs
     def stop: () -> bool
   end
 
+  # Optional (spin_jobs/pool): bounded concurrent worker pool with a connection per worker.
+  class Pool
+    attr_reader concurrency: Integer
+
+    def initialize: (Registry registry, ?concurrency: Integer, ?clock: _Clock, ?backoff: Backoff,
+                     ?lease_ms: Integer, ?poll_ms: Integer, ?min_poll_ms: Integer?, ?settle_ms: Integer,
+                     ?notify: bool, ?on_event: _EventSink?) { () -> _Database } -> void
+    def run: (?trap_term: bool) -> nil
+    def drain: (?Integer limit) -> Integer
+    def stop: () -> bool
+  end
+
   # Optional (spin_jobs/road_cli): the jobs commands on a Road::CLI.
   module RoadCLI
     # What register needs to open a connection for each command.
