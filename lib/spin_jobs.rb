@@ -76,7 +76,6 @@ module SpinJobs
           correlation_id TEXT
         );
         CREATE INDEX IF NOT EXISTS spin_jobs_due ON spin_jobs (state, run_at, id);
-        CREATE INDEX IF NOT EXISTS spin_jobs_leases ON spin_jobs (lease_until, id) WHERE state = 'running';
       SQL
       version = db.single_value("SELECT max(version) FROM spin_jobs_schema", [])
       if version.nil?

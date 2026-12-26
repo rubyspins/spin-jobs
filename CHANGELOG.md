@@ -2,8 +2,7 @@
 
 ## Unreleased
 
-- Partial index `spin_jobs_leases` on `(lease_until, id) WHERE state = 'running'`,
-  `UPDATE ... RETURNING` claims on SQLite, single-query `record_failure`, and
+- `UPDATE ... RETURNING` claims on SQLite, single-query `record_failure`, and
   `Queue#claim_batch(limit, lease_ms)` / `Queue#finish_many(jobs)` for bounded batch
   claiming and completion.
 - Adaptive polling on SQLite (`min_poll_ms:` backing off up to `poll_ms:`) and
