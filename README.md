@@ -36,11 +36,11 @@ pool.run # until SIGTERM
 ```
 
 On PostgreSQL, `enqueue` and `enqueue_many` send a transactional `NOTIFY` (`spin_jobs_ready`)
-so idle workers wake up immediately while still using `poll_ms` as a fallback check. On
+so listening workers can wake early while still using `poll_ms` as a fallback check. On
 SQLite, `Worker#run` polls adaptively from `min_poll_ms` (default 10 ms) up to `poll_ms`.
 
 `Queue#claim_batch(limit, lease_ms)` and `Queue#finish_many(jobs)` let callers claim and
-finish small batches bounded to free worker capacity in one transaction.
+finish small batches. Each call has its own transaction. Limit claims to free workers.
 
 Inside a periodic supervisor pass (such as `Road::Server#every`), `worker.drain(10)` runs
 up to that many due jobs, stops on `:idle` or `:busy`, and returns how many ran.

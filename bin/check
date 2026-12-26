@@ -9,13 +9,13 @@
 #
 #   SPINEL_ROOT=/path/to/spinel SPINOFF_LIB=/path/to/spinoff/lib bin/check
 #
-# SPINOFF_LIB is the lib directory of a spin-off checkout at v0.9.0 or later. With
+# SPINOFF_LIB is the lib directory of a spin-off checkout at v0.12.0 or later. With
 # ROAD_LIB (Road 0.4.3 or later) it also runs the shop example (examples/shop.rb, its
 # jobs commands on Road::CLI) through examples/transcript.sh on CRuby and as both builds.
 set -eu
 cd "$(dirname "$0")/.."
 : "${SPINEL_ROOT:?set SPINEL_ROOT to a built Spinel checkout}"
-: "${SPINOFF_LIB:?set SPINOFF_LIB to the lib directory of spin-off v0.9.0 or later}"
+: "${SPINOFF_LIB:?set SPINOFF_LIB to the lib directory of spin-off v0.12.0 or later}"
 export LANG="${LANG:-en_US.UTF-8}"
 mkdir -p build
 

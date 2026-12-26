@@ -75,6 +75,27 @@ Dir.mktmpdir("spin-jobs-pool-") do |dir|
 
   check "pool.run processed all 4 additional jobs", handler.keys.uniq.size, 12
   check "pool.run exited cleanly on stop", run_thread.alive?, false
+  # Exercise the actual trap. Calling stop directly would hide a trap-context mutex error.
+  pid = fork do
+    pool.run
+    exit! 0
+  end
+  begin
+    sleep 0.15
+    Process.kill("TERM", pid)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 3
+    until Process.waitpid(pid, Process::WNOHANG)
+      raise "pool did not stop after TERM" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      sleep 0.02
+    end
+    finished = true
+    check "pool handles SIGTERM", $?.success?, true
+  ensure
+    if !finished && Process.waitpid(pid, Process::WNOHANG).nil?
+      Process.kill("KILL", pid)
+      Process.wait(pid)
+    end
+  end
 end
 
 puts $failures.zero? ? "all pool checks pass" : "#{$failures} pool checks failed"

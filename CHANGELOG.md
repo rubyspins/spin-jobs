@@ -2,13 +2,13 @@
 
 ## Unreleased
 
-- `UPDATE ... RETURNING` claims on SQLite, single-query `record_failure`, and
+- `UPDATE ... RETURNING` claims on SQLite, one read before the guarded `record_failure` update, and
   `Queue#claim_batch(limit, lease_ms)` / `Queue#finish_many(jobs)` for bounded batch
   claiming and completion.
 - Adaptive polling on SQLite (`min_poll_ms:` backing off up to `poll_ms:`) and
   transactional PostgreSQL `LISTEN`/`NOTIFY` (`spin_jobs_ready`) with `poll_ms` fallback.
 - Optional `SpinJobs::Pool` (`require "spin_jobs/pool"`) for bounded multi-worker
-  concurrency with a separate database connection per worker.
+  concurrency with a separate database connection per worker and graceful SIGTERM shutdown.
 - Minimum `spin-off` dependency raised to `>= 0.12.0`.
 
 ## 0.3.1 (2026-12-25)
