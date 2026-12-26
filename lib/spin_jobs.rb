@@ -30,6 +30,7 @@ module SpinJobs
   RUNNING = "running"
   DONE = "done"
   FAILED = "failed"
+  NOTIFY_CHANNEL = "spin_jobs_ready"
 
   # Bounded safe ASCII allowlist (1..128 bytes of [A-Za-z0-9._:-]) so correlation IDs
   # are safe in operator views, logs and headers without coupling to any web framework.
@@ -183,6 +184,7 @@ module SpinJobs
     INSERT_ROW = "(?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)"
     INSERT_TAIL = " ON CONFLICT (key) DO NOTHING"
     INSERT_ONE = "#{INSERT_HEAD}#{INSERT_ROW}#{INSERT_TAIL}"
+    INSERT_ONE_PG_NOTIFY = "WITH ins AS (#{INSERT_ONE} RETURNING id) SELECT id, pg_notify('#{NOTIFY_CHANNEL}', '') FROM ins"
     INSERT_BATCH = "#{INSERT_HEAD}#{Array.new(BATCH, INSERT_ROW).join(", ")}#{INSERT_TAIL}"
     # The next due job's candidates: the earliest due pending job and the earliest running
     # job whose lease expired, by (run_at, id). Each side is one LIMIT 1 seek on spin_jobs_due,
@@ -213,12 +215,25 @@ module SpinJobs
 
     attr_reader :clock
 
-    def initialize(db, clock = SystemClock.new, backoff = Backoff.new)
+    def initialize(db, clock = SystemClock.new, backoff = Backoff.new, notify: true)
       @db = db
       @postgres = db.dialect.name == "postgres"
+      @notify = notify && @postgres
       @clock = clock
       @backoff = backoff
       @serial = 0
+    end
+
+    def postgres? = @postgres
+    def notify? = @notify
+
+    # Waits up to timeout_ms for a PostgreSQL readiness notification. Returns true if woken
+    # early by a notification, false on timeout or when notifications are disabled.
+    def wait_for_work(timeout_ms)
+      return false unless @notify && timeout_ms > 0
+      !@db.listen(NOTIFY_CHANNEL, timeout: timeout_ms / 1000.0).nil?
+    rescue Spinoff::Error
+      false
     end
 
     # Adds a job unless one with key exists. Returns its id, or nil for a duplicate key.
@@ -229,7 +244,8 @@ module SpinJobs
       check_options(max_attempts, correlation_id)
       now = @clock.now_ms
       due = run_at_ms.nil? ? now : run_at_ms
-      id = @db.single_value("#{INSERT_ONE} RETURNING id", [key, handler, payload, version, due, max_attempts, now, now, correlation_id])
+      sql = (@notify && due <= now) ? INSERT_ONE_PG_NOTIFY : "#{INSERT_ONE} RETURNING id"
+      id = @db.single_value(sql, [key, handler, payload, version, due, max_attempts, now, now, correlation_id])
       id.nil? ? nil : id.to_i
     end
 
@@ -257,6 +273,9 @@ module SpinJobs
         while i < count
           added += @db.write(INSERT_ONE, [keys[i], handler, payloads[i], version, due, max_attempts, now, now, correlation_id])
           i += 1
+        end
+        if @notify && added > 0 && due <= now
+          @db.single_value("SELECT pg_notify(?, '')", [NOTIFY_CHANNEL])
         end
       end
       added
@@ -510,11 +529,14 @@ module SpinJobs
     # on_event: optional callable receiving (event_name, job, detail) where event_name is
     # "start", "done", "retry", "failed", "stale", or "unrecorded" and detail is "" or the
     # non-sensitive error kind (never raw payloads or exception messages).
-    def initialize(queue, registry, lease_ms: 60_000, poll_ms: 1000, settle_ms: 30_000, on_event: nil)
+    def initialize(queue, registry, lease_ms: 60_000, poll_ms: 1000, min_poll_ms: nil, settle_ms: 30_000, on_event: nil)
       @queue = queue
       @registry = registry
       @lease_ms = lease_ms
       @poll_ms = poll_ms
+      min_default = poll_ms < 10 ? poll_ms : 10
+      raw_min = min_poll_ms.nil? ? min_default : min_poll_ms
+      @min_poll_ms = raw_min > poll_ms ? poll_ms : (raw_min < 0 ? 0 : raw_min)
       @settle_ms = settle_ms
       @on_event = on_event
       @stopping = false
@@ -570,17 +592,40 @@ module SpinJobs
       ran
     end
 
-    # Works until stop (or SIGTERM, if trap_term), sleeping poll_ms when nothing is due.
+    # Works until stop (or SIGTERM, if trap_term). On PostgreSQL, waits on LISTEN/NOTIFY
+    # with poll_ms as the fallback check interval. On SQLite, polls adaptively starting at
+    # min_poll_ms and backing off exponentially up to poll_ms while idle.
     # A job already running when asked to stop finishes first.
     def run(trap_term: true)
       Signal.trap("TERM") { @stopping = true } if trap_term
+      cur_poll = @min_poll_ms
       until @stopping
         result = work_once
-        next unless result == :idle || result == :busy
-        slept = 0
-        while slept < @poll_ms && !@stopping
-          sleep 0.05
-          slept += 50
+        unless result == :idle || result == :busy
+          cur_poll = @min_poll_ms
+          next
+        end
+        if result == :idle && @queue.notify? && @poll_ms > 0
+          waited = 0
+          while waited < @poll_ms && !@stopping
+            rem = @poll_ms - waited
+            slice = rem < 50 ? rem : 50
+            break if @queue.wait_for_work(slice)
+            waited += slice
+          end
+        else
+          target = result == :busy ? (cur_poll < 50 ? cur_poll : 50) : cur_poll
+          slept = 0
+          while slept < target && !@stopping
+            rem = target - slept
+            step = rem < 50 ? rem : 50
+            sleep(step / 1000.0) if step > 0
+            slept += step
+          end
+          if result == :idle && cur_poll < @poll_ms
+            doubled = cur_poll > 0 ? cur_poll * 2 : 10
+            cur_poll = doubled > @poll_ms ? @poll_ms : doubled
+          end
         end
       end
       nil

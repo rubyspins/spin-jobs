@@ -141,6 +141,43 @@ rest = jobs.claim_batch(5, 1000)
 check("pg claim_batch remainder", rest.length, 2)
 check("pg finish_many remainder", jobs.finish_many(rest).all?, true)
 
+# LISTEN/NOTIFY wakes an idle worker much faster than poll_ms (and rollback sends nothing).
+before_done = jobs.counts["done"]
+notify_pid = fork do
+  wdb = Spinoff.postgres(URL)
+  wq = SpinJobs::Queue.new(wdb, SpinJobs::ManualClock.new(START + 10_000))
+  wreg = SpinJobs::Registry.new.register("log", LogHandler.new(wdb, "notify"))
+  w = SpinJobs::Worker.new(wq, wreg, poll_ms: 5000)
+  w.run(trap_term: true)
+  wdb.close
+  exit!(0)
+end
+sleep 0.25
+t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+# Rolled-back enqueue must not leave a job
+begin
+  db.transaction do
+    jobs.enqueue("notify-rb", "log", "nope")
+    raise ArgumentError, "rollback"
+  end
+rescue ArgumentError
+end
+# Committed enqueue wakes the worker immediately
+jobs.enqueue("notify-ok", "log", "yes")
+woke_fast = false
+40.times do
+  if jobs.counts["done"] == before_done + 1
+    woke_fast = true
+    break
+  end
+  sleep 0.025
+end
+wake_elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+Process.kill("TERM", notify_pid)
+Process.wait2(notify_pid)
+check("pg notify wakes idle worker under 1s (poll_ms=5000)", woke_fast && wake_elapsed < 1.0, true)
+check("pg notify ignored rolled-back job", jobs.counts["pending"], 0)
+
 db.run("DROP TABLE spin_jobs, spin_jobs_schema, bookings, work_log")
 db.close
 puts $failures.zero? ? "all checks passed" : "#{$failures} checks failed"

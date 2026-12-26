@@ -17,6 +17,7 @@ module SpinJobs
   RUNNING: String
   DONE: String
   FAILED: String
+  NOTIFY_CHANNEL: String
 
   # What SpinJobs needs from a database connection.
   interface _Database
@@ -26,6 +27,7 @@ module SpinJobs
     def write: (String sql, Array[untyped] binds) -> Integer
     def each_values: (String sql, Array[untyped] binds) { (Array[untyped] values) -> void } -> nil
     def last_insert_id: () -> Integer
+    def listen: (String channels, ?timeout: Float?) -> untyped
   end
 
   # A clock in whole milliseconds; SystemClock and ManualClock are two.
@@ -124,11 +126,15 @@ module SpinJobs
     INSERT_ROW: String
     INSERT_TAIL: String
     INSERT_ONE: String
+    INSERT_ONE_PG_NOTIFY: String
     INSERT_BATCH: String
 
     attr_reader clock: _Clock
 
-    def initialize: (_Database db, ?_Clock clock, ?Backoff backoff) -> void
+    def initialize: (_Database db, ?_Clock clock, ?Backoff backoff, ?notify: bool) -> void
+    def postgres?: () -> bool
+    def notify?: () -> bool
+    def wait_for_work: (Integer timeout_ms) -> bool
 
     # The new job's id, or nil for a duplicate key. Raises ArgumentError for max_attempts
     # below 1 or an invalid correlation_id.
@@ -194,8 +200,8 @@ module SpinJobs
 
   # Takes jobs from a queue and runs their handlers, one at a time.
   class Worker
-    def initialize: (Queue queue, Registry registry, ?lease_ms: Integer, ?poll_ms: Integer, ?settle_ms: Integer,
-                     ?on_event: _EventSink?) -> void
+    def initialize: (Queue queue, Registry registry, ?lease_ms: Integer, ?poll_ms: Integer, ?min_poll_ms: Integer?,
+                     ?settle_ms: Integer, ?on_event: _EventSink?) -> void
 
     # :idle, :busy, :done, :retry, :failed, :stale or :unrecorded.
     def work_once: () -> Symbol
