@@ -75,6 +75,7 @@ module SpinJobs
           correlation_id TEXT
         );
         CREATE INDEX IF NOT EXISTS spin_jobs_due ON spin_jobs (state, run_at, id);
+        CREATE INDEX IF NOT EXISTS spin_jobs_leases ON spin_jobs (lease_until, id) WHERE state = 'running';
       SQL
       version = db.single_value("SELECT max(version) FROM spin_jobs_schema", [])
       if version.nil?
@@ -197,6 +198,19 @@ module SpinJobs
                      "ORDER BY run_at, id LIMIT 1 FOR UPDATE SKIP LOCKED) " \
                      "RETURNING id, key, handler, payload, payload_version, attempts, correlation_id"
 
+    CLAIM_BATCH_PG = "UPDATE spin_jobs SET state = 'running', attempts = attempts + 1, lease_token = ?, lease_until = ?, updated_at = ? " \
+                     "WHERE id IN (SELECT id FROM spin_jobs WHERE (state = 'pending' AND run_at <= ?) OR (state = 'running' AND lease_until <= ?) " \
+                     "ORDER BY run_at, id LIMIT ? FOR UPDATE SKIP LOCKED) " \
+                     "RETURNING id, key, handler, payload, payload_version, attempts, correlation_id"
+
+    CLAIM_ONE_SQLITE = "UPDATE spin_jobs SET state = 'running', attempts = attempts + 1, lease_token = ?, lease_until = ?, updated_at = ? " \
+                       "WHERE id = ? RETURNING id, key, handler, payload, payload_version, attempts, correlation_id"
+
+    EXPIRE_STALE = "UPDATE spin_jobs SET state = 'failed', lease_token = NULL, lease_until = NULL, " \
+                   "last_error = 'lease expired after the last attempt', last_error_kind = 'lease expired after the last attempt', " \
+                   "updated_at = ? " \
+                   "WHERE state = 'running' AND lease_until <= ? AND attempts >= max_attempts"
+
     attr_reader :clock
 
     def initialize(db, clock = SystemClock.new, backoff = Backoff.new)
@@ -257,13 +271,7 @@ module SpinJobs
       token = next_token(now)
       job = nil
       @db.transaction(immediate: true) do
-        @db.write(
-          "UPDATE spin_jobs SET state = 'failed', lease_token = NULL, lease_until = NULL, " \
-          "last_error = 'lease expired after the last attempt', last_error_kind = 'lease expired after the last attempt', " \
-          "updated_at = ? " \
-          "WHERE state = 'running' AND lease_until <= ? AND attempts >= max_attempts",
-          [now, now]
-        )
+        @db.write(EXPIRE_STALE, [now, now])
         if @postgres
           @db.each_values(CLAIM_SKIPPING, [token, now + lease_ms, now, now, now]) do |r|
             job = Job.new(r[0].to_i, r[1], r[2], r[3], r[4].to_i, r[5].to_i, token, r[6])
@@ -280,17 +288,54 @@ module SpinJobs
           end
         end
         unless id.nil?
-          @db.write(
-            "UPDATE spin_jobs SET state = 'running', attempts = attempts + 1, lease_token = ?, lease_until = ?, updated_at = ? " \
-            "WHERE id = ?",
-            [token, now + lease_ms, now, id]
-          )
-          @db.each_values("SELECT id, key, handler, payload, payload_version, attempts, correlation_id FROM spin_jobs WHERE id = ?", [id]) do |r|
+          @db.each_values(CLAIM_ONE_SQLITE, [token, now + lease_ms, now, id]) do |r|
             job = Job.new(r[0].to_i, r[1], r[2], r[3], r[4].to_i, r[5].to_i, token, r[6])
           end
         end
       end
       job
+    end
+
+    # Claims up to limit due jobs in one short transaction, ordered by (run_at, id).
+    # Pass the caller's free worker capacity so jobs are never reserved without a worker ready.
+    def claim_batch(limit, lease_ms)
+      return [] if limit <= 0
+      if limit == 1
+        one = claim(lease_ms)
+        return one.nil? ? [] : [one]
+      end
+      now = @clock.now_ms
+      token = next_token(now)
+      jobs = []
+      @db.transaction(immediate: true) do
+        @db.write(EXPIRE_STALE, [now, now])
+        if @postgres
+          @db.each_values(CLAIM_BATCH_PG, [token, now + lease_ms, now, now, now, limit]) do |r|
+            jobs << Job.new(r[0].to_i, r[1], r[2], r[3], r[4].to_i, r[5].to_i, token, r[6])
+          end
+          next
+        end
+        candidates = []
+        @db.each_values(
+          "SELECT id, run_at FROM spin_jobs WHERE state = 'pending' AND run_at <= ? ORDER BY run_at, id LIMIT ?",
+          [now, limit]
+        ) { |r| candidates << [r[1].to_i, r[0].to_i] }
+        @db.each_values(
+          "SELECT id, run_at FROM spin_jobs WHERE state = 'running' AND lease_until <= ? ORDER BY run_at, id LIMIT ?",
+          [now, limit]
+        ) { |r| candidates << [r[1].to_i, r[0].to_i] }
+        candidates.sort! { |a, b| a[0] == b[0] ? a[1] <=> b[1] : a[0] <=> b[0] }
+        take = candidates.length < limit ? candidates.length : limit
+        i = 0
+        while i < take
+          id = candidates[i][1]
+          @db.each_values(CLAIM_ONE_SQLITE, [token, now + lease_ms, now, id]) do |r|
+            jobs << Job.new(r[0].to_i, r[1], r[2], r[3], r[4].to_i, r[5].to_i, token, r[6])
+          end
+          i += 1
+        end
+      end
+      jobs
     end
 
     # Marks a claimed job done. False when the claim is no longer this one's: its lease
@@ -304,6 +349,29 @@ module SpinJobs
       ) == 1
     end
 
+    # Marks multiple claimed jobs done in one transaction. Returns an Array of booleans
+    # in the same order as jobs (false for any stale claim).
+    def finish_many(jobs)
+      return [] if jobs.empty?
+      now = @clock.now_ms
+      results = []
+      @db.transaction(immediate: true) do
+        i = 0
+        while i < jobs.length
+          j = jobs[i]
+          ok = @db.write(
+            "UPDATE spin_jobs SET state = 'done', lease_token = NULL, lease_until = NULL, last_error = NULL, " \
+            "last_error_kind = NULL, updated_at = ? " \
+            "WHERE id = ? AND state = 'running' AND lease_token = ?",
+            [now, j.id, j.token]
+          ) == 1
+          results << ok
+          i += 1
+        end
+      end
+      results
+    end
+
     # Records a failed attempt: due again after the backoff delay, or failed for good after
     # max_attempts (or at once when permanent). False when the claim is stale. Returns the
     # state written otherwise.
@@ -312,13 +380,19 @@ module SpinJobs
     # when message may hold private data and there is nothing safer to show.
     def record_failure(job, message, permanent: false, delay_ms: 0, kind: nil)
       now = @clock.now_ms
-      attempts = @db.single_value("SELECT attempts FROM spin_jobs WHERE id = ? AND state = 'running' AND lease_token = ?",
-                                  [job.id, job.token])
+      attempts = nil
+      max = 0
+      @db.each_values(
+        "SELECT attempts, max_attempts FROM spin_jobs WHERE id = ? AND state = 'running' AND lease_token = ?",
+        [job.id, job.token]
+      ) do |r|
+        attempts = r[0].to_i
+        max = r[1].to_i
+      end
       return false if attempts.nil?
-      max = @db.single_value("SELECT max_attempts FROM spin_jobs WHERE id = ?", [job.id])
       final = permanent || attempts >= max
       state = final ? FAILED : PENDING
-      wait = @backoff.delay_ms(Integer(attempts))
+      wait = @backoff.delay_ms(attempts)
       wait = delay_ms if delay_ms > wait
       due = final ? now : now + wait
       changed = @db.write(

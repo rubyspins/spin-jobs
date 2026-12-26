@@ -132,6 +132,15 @@ check("the late finish is refused", "#{jobs.finish(dead)} #{jobs.finish(again)}"
 
 jobs.enqueue_many("log", Array.new(12) { |i| "drain-#{i}" }, Array.new(12, "x"))
 check("drain stops at its limit, then when idle", "#{worker.drain(10)} #{worker.drain(10)}", "10 2")
+
+jobs.enqueue_many("log", Array.new(5) { |i| "batch-#{i}" }, Array.new(5, "x"))
+batch = jobs.claim_batch(3, 1000)
+check("pg claim_batch count", batch.length, 3)
+check("pg finish_many", jobs.finish_many(batch).all?, true)
+rest = jobs.claim_batch(5, 1000)
+check("pg claim_batch remainder", rest.length, 2)
+check("pg finish_many remainder", jobs.finish_many(rest).all?, true)
+
 db.run("DROP TABLE spin_jobs, spin_jobs_schema, bookings, work_log")
 db.close
 puts $failures.zero? ? "all checks passed" : "#{$failures} checks failed"

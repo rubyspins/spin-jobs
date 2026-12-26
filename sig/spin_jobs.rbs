@@ -115,6 +115,10 @@ module SpinJobs
   class Queue
     INFO_COLUMNS: String
     NEXT_DUE: String
+    CLAIM_SKIPPING: String
+    CLAIM_BATCH_PG: String
+    CLAIM_ONE_SQLITE: String
+    EXPIRE_STALE: String
     BATCH: Integer
     INSERT_HEAD: String
     INSERT_ROW: String
@@ -139,8 +143,14 @@ module SpinJobs
     # The next due job, claimed, or nil.
     def claim: (Integer lease_ms) -> Job?
 
+    # Claims up to limit due jobs in one transaction.
+    def claim_batch: (Integer limit, Integer lease_ms) -> Array[Job]
+
     # false when the claim is no longer this one's.
     def finish: (Job job) -> bool
+
+    # Marks multiple claimed jobs done in one transaction; false entries were stale.
+    def finish_many: (Array[Job] jobs) -> Array[bool]
 
     # The state written (PENDING or FAILED), or false when the claim is stale.
     def record_failure: (Job job, String message, ?permanent: bool, ?delay_ms: Integer, ?kind: String?) -> (String | false)
