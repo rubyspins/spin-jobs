@@ -817,7 +817,29 @@ def worker_drain
   db.close
 end
 
+def batch_claim_and_finish
+  db = setup(fresh("batch"))
+  clock = SpinJobs::ManualClock.new(START)
+  q = SpinJobs::Queue.new(db, clock)
+  5.times { |i| q.enqueue("b-#{i}", "h", i.to_s, run_at_ms: START + (i < 4 ? 0 : 5000)) }
+  batch = q.claim_batch(3, 1000)
+  check "claim_batch respects limit and order", batch.map { |j| j.key }.join(","), "b-0,b-1,b-2"
+  # Expire lease on b-0..b-2 and reclaim b-0 with another claim so b-0's old token becomes stale
+  clock.advance(1001)
+  reclaimed = q.claim(1000)
+  check "reclaimed expired job from batch", reclaimed.key, "b-0"
+  # Mark b-0 (stale), b-1 (still running with original token), b-2 (still running) via finish_many
+  res = q.finish_many(batch)
+  check "finish_many rejects stale token and finishes valid ones", res.map { |v| v ? "t" : "f" }.join(","), "f,t,t"
+  check "reclaimed job finishes with new token", q.finish(reclaimed), true
+  rest = q.claim_batch(5, 1000)
+  check "claim_batch stops at due jobs only", rest.map { |j| j.key }.join(","), "b-3"
+  check "finish_many remaining", q.finish_many(rest).map { |v| v ? "t" : "f" }.join(","), "t"
+  db.close
+end
+
 claim_order_and_plan
+batch_claim_and_finish
 enqueue_many_jobs
 worker_drain
 puts $failures.zero? ? "all checks pass" : "#{$failures} checks failed"

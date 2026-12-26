@@ -16,7 +16,7 @@ permissions:
   contents: read
 env:
   SPINEL_REV: 7783a8c658624987a17529aa9d43abe7e44e7f15
-  SPINOFF_REF: v0.9.0
+  SPINOFF_REF: v0.14.0
   ROAD_REF: v0.7.0
 jobs:
   test:
@@ -34,6 +34,8 @@ jobs:
       - run: rbs -I sig validate
       - run: git clone --depth 1 --branch "$SPINOFF_REF" https://github.com/rubyspins/spinoff.git ../spinoff
       - run: mkdir -p build && ruby -I lib -I ../spinoff/lib check.rb build/check
+
+      - run: ruby -I ../spinoff/lib check_pool.rb
 
   native:
     strategy:
