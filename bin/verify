@@ -129,6 +129,20 @@ Dir.mktmpdir("spin-jobs-verify-") do |tmp|
     native_out, = run(["sh", "transcript.sh", "native", "./shop"], chdir: app, env: iso)
     die "the shop worker did not stop on SIGTERM" unless ruby_out.include?("(worker exit 0)")
     same("shop example on Road::CLI", ruby_out, native_out)
+
+    # The same app as a package: `spin build` finds a gem's files from its root, not from lib/.
+    package = File.join(tmp, "package")
+    FileUtils.mkdir_p(File.join(package, "bin"))
+    FileUtils.cp(File.join(ROOT, "examples", "shop.rb"), File.join(package, "bin"))
+    FileUtils.cp(File.join(ROOT, "examples", "transcript.sh"), package)
+    FileUtils.mkdir_p(File.join(package, "native"))
+    names = %w[spin-jobs spin-off spin-road]
+    File.write(File.join(package, "spin.toml"), "[package]\nname = \"shop\"\nversion = \"0.0.1\"\n\n[dependencies]\n" +
+      names.zip(paths).map { |name, path| "#{name} = { path = #{path.dump} }\n" }.join)
+    spin_env = iso.merge("PATH" => "#{File.join(spinel_root, "bin")}#{File::PATH_SEPARATOR}#{ENV.fetch("PATH")}")
+    run([File.join(spinel_root, "bin", "spin"), "build"], chdir: package, env: spin_env)
+    package_out, = run(["sh", "transcript.sh", "native", "./build/bin/shop"], chdir: package, env: iso)
+    same("shop example from spin build", ruby_out, package_out)
   else
     puts "SKIP shop example (set ROAD_SRC)"
   end

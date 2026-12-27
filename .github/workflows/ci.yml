@@ -16,8 +16,9 @@ permissions:
   contents: read
 env:
   SPINEL_REV: 7783a8c658624987a17529aa9d43abe7e44e7f15
-  SPINOFF_REF: v0.9.0
-  ROAD_REF: v0.7.0
+  SPINOFF_FLOOR: v0.9.0 # the oldest the gemspec allows
+  SPINOFF_REF: v0.14.0
+  ROAD_REF: v0.14.0
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -32,7 +33,7 @@ jobs:
           ruby-version: ${{ matrix.ruby }}
       - run: gem install --no-document sqlite3 rbs
       - run: rbs -I sig validate
-      - run: git clone --depth 1 --branch "$SPINOFF_REF" https://github.com/rubyspins/spinoff.git ../spinoff
+      - run: git clone --depth 1 --branch "$SPINOFF_FLOOR" https://github.com/rubyspins/spinoff.git ../spinoff
       - run: mkdir -p build && ruby -I lib -I ../spinoff/lib check.rb build/check
 
   native:

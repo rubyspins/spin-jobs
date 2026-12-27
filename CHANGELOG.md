@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2 (2026-12-27)
+
+- `require "spin_jobs/road_cli"` works in apps built with `spin build`.
+
 ## 0.3.1 (2026-12-25)
 
 - Checked on rubyspins/spinel `7783a8c658`, which has upstream Spinel's latest changes. The code is unchanged.
