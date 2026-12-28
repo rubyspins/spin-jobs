@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 # Optional: SpinJobs commands on a Road::CLI (road/cli, Road 0.4.3 or later). Nothing in
 # spin_jobs.rb needs Road; require this file only in a binary that has a Road::CLI.
 #

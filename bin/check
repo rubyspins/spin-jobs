@@ -13,6 +13,7 @@
 # ROAD_LIB (Road 0.4.3 or later) it also runs the shop example (examples/shop.rb, its
 # jobs commands on Road::CLI) through examples/transcript.sh on CRuby and as both builds.
 set -eu
+export RUBYOPT="--enable-frozen-string-literal ${RUBYOPT:-}" # as Spinel does
 cd "$(dirname "$0")/.."
 : "${SPINEL_ROOT:?set SPINEL_ROOT to a built Spinel checkout}"
 : "${SPINOFF_LIB:?set SPINOFF_LIB to the lib directory of spin-off v0.9.0 or later}"

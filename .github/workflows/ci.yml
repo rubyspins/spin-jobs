@@ -37,7 +37,7 @@ jobs:
       - run: gem install --no-document sqlite3 rbs
       - run: rbs -I sig validate
       - run: git clone --depth 1 --branch "$SPINOFF_FLOOR" https://github.com/rubyspins/spinoff.git ../spinoff
-      - run: mkdir -p build && ruby -I lib -I ../spinoff/lib check.rb build/check
+      - run: mkdir -p build && ruby --enable-frozen-string-literal -I lib -I ../spinoff/lib check.rb build/check
 
   native:
     strategy:

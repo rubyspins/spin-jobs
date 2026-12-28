@@ -15,6 +15,9 @@ require "open3"
 require "rbconfig"
 require "tmpdir"
 
+# The programs it runs freeze their string literals, as Spinel does.
+ENV["RUBYOPT"] = [ENV["RUBYOPT"], "--enable-frozen-string-literal"].compact.join(" ")
+
 ROOT = File.expand_path("..", __dir__)
 
 def die(msg)
