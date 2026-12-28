@@ -66,7 +66,7 @@ with operator commands on [Spin Road](https://github.com/rubyspins/spin-road)'s 
 - No heartbeat: a handler that overruns its lease is not interrupted and may run twice.
 - A key stays unique until `prune_done` deletes its done job. After that the same key
   can be enqueued again.
-- No priorities, cron, threads, dashboard or databases other than SQLite and PostgreSQL.
+- SpinJobs supports SQLite and PostgreSQL. Priorities, cron and threaded workers are outside its scope.
 
 ## Operating
 
@@ -74,6 +74,9 @@ with operator commands on [Spin Road](https://github.com/rubyspins/spin-road)'s 
 and `#prune_done(older_than_ms)`. With Road, `require "spin_jobs/road_cli"` and
 `SpinJobs::RoadCLI.register(cli, connector, registry)` add `jobs work`, `once`, `counts`,
 `list`, `show`, `retry` and `dismiss`.
+
+For a web dashboard, mount [SpinDash](https://github.com/rubyspins/spin-dash) behind
+your Road app's login to inspect jobs and retry or dismiss failures.
 
 ### Correlation IDs
 
