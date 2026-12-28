@@ -43,7 +43,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-24.04]
+        # Pull requests skip macOS, where GitHub often has no free machine. It runs on main, and locally before a merge.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["macos-15", "ubuntu-24.04"]') }}
     runs-on: ${{ matrix.os }}
     env:
       LANG: en_US.UTF-8
