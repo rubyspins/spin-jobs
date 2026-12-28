@@ -25,6 +25,7 @@ end
 def env_dir(name, required: true)
   value = ENV.fetch(name, "")
   return nil if value.empty? && !required
+
   die "set #{name}" if value.empty?
   dir = File.expand_path(value)
   die "#{name} is not a directory: #{dir}" unless File.directory?(dir)
@@ -32,8 +33,9 @@ def env_dir(name, required: true)
 end
 
 def run(cmd, chdir:, env: {}, label: cmd.join(" "))
-  out, err, status = Open3.capture3(env, *cmd, chdir: chdir)
+  out, err, status = Open3.capture3(env, *cmd, chdir:)
   return [out, err] if status.success?
+
   warn "FAIL [#{label}] (exit #{status.exitstatus})"
   warn out unless out.empty?
   warn err unless err.empty?
@@ -42,6 +44,7 @@ end
 
 def same(label, cruby, native)
   return puts("PASS #{label}: identical (#{cruby.lines.size} lines)") if cruby == native
+
   die "#{label} differs\n--- CRuby\n#{cruby}\n--- native\n#{native}"
 end
 
@@ -52,7 +55,7 @@ spinel = File.join(spinel_root, "bin", "spinel")
 ENV["LC_ALL"] ||= "en_US.UTF-8"
 
 # 1. The library's own checks, CRuby against native.
-check_env = {"SPINOFF_LIB" => File.join(spinoff_src, "lib")}
+check_env = { "SPINOFF_LIB" => File.join(spinoff_src, "lib") }
 check_env["ROAD_LIB"] = File.join(road_src, "lib") if road_src
 system(check_env, File.join(ROOT, "bin", "check"), chdir: ROOT) || die("bin/check")
 puts "PASS bin/check"
@@ -71,12 +74,12 @@ Dir.mktmpdir("spin-jobs-verify-") do |tmp|
   # 3. Install them in an empty GEM_HOME. Only third-party gems (sqlite3) may come from
   # the system gem directory.
   home = File.join(tmp, "gems")
-  iso = {"GEM_HOME" => home, "GEM_PATH" => [home, Gem.default_dir].join(File::PATH_SEPARATOR),
-         "RUBYOPT" => nil, "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil}
+  iso = { "GEM_HOME" => home, "GEM_PATH" => [home, Gem.default_dir].join(File::PATH_SEPARATOR),
+         "RUBYOPT" => nil, "RUBYLIB" => nil, "BUNDLE_GEMFILE" => nil }
   run(["gem", "install", "--local", "--no-document", "--ignore-dependencies", *files], chdir: tmp, env: iso)
   app = File.join(tmp, "app")
   FileUtils.mkdir_p(app)
-  locate = 'print %w[spin-jobs spin-off spin-road].filter_map { |n| ' \
+  locate = "print %w[spin-jobs spin-off spin-road].filter_map { |n| " \
            'Gem::Specification.find_all_by_name(n).first&.full_gem_path }.join("\n")'
   paths, = run([RbConfig.ruby, "-e", locate], chdir: app, env: iso)
   paths = paths.split("\n")
@@ -91,11 +94,11 @@ Dir.mktmpdir("spin-jobs-verify-") do |tmp|
   run(["bundle", "install", "--local", "--quiet"], chdir: app, env: bundler)
   [
     'Bundler.require; SpinJobs::Queue; require "spin_jobs"; require "spin-jobs"',
-    'require "spin_jobs"; require "spin-jobs"; Bundler.require',
+    'require "spin_jobs"; require "spin-jobs"; Bundler.require'
   ].each do |code|
     _, err = run(["bundle", "exec", "ruby", "-w", "-e", "require 'bundler/setup'; #{code}; " \
                   "n = $LOADED_FEATURES.grep(%r{/spin_jobs\\.rb\\z}).size; abort(\"loaded \#{n} times\") unless n == 1"],
-                 chdir: app, env: bundler, label: code)
+      chdir: app, env: bundler, label: code)
     die "warnings for #{code}:\n#{err}" if err.match?(/already initialized|previous definition/)
   end
   puts "PASS Bundler.require and both require spellings load SpinJobs once"
@@ -105,7 +108,7 @@ Dir.mktmpdir("spin-jobs-verify-") do |tmp|
   shipped = Dir.glob("**/*.rbs", base: sig).sort
   die "the installed gem has no sig/*.rbs" if shipped.empty?
   die "the gem's sig/ differs from the source's" unless shipped == Dir.glob("**/*.rbs", base: File.join(ROOT, "sig")).sort &&
-    shipped.all? { |f| File.read(File.join(sig, f)) == File.read(File.join(ROOT, "sig", f)) }
+                                                        shipped.all? { |f| File.read(File.join(sig, f)) == File.read(File.join(ROOT, "sig", f)) }
   puts "PASS the gem ships its signatures (#{shipped.join(", ")})"
 
   # 6. The examples from the installed gems, CRuby against native, built without signatures

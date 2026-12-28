@@ -12,7 +12,7 @@ $failures = 0
 def check(label, actual, expected)
   ok = actual == expected
   $failures += 1 unless ok
-  puts "#{ok ? "ok  " : "FAIL"} #{label}: #{actual}#{ok ? "" : " (expected #{expected})"}"
+  puts "#{ok ? "ok  " : "FAIL"} #{label}: #{actual}#{" (expected #{expected})" unless ok}"
 end
 
 class LogHandler
@@ -112,7 +112,8 @@ worker = SpinJobs::Worker.new(jobs, registry)
 id = jobs.enqueue("flaky", "flaky", "secret", max_attempts: 3)
 first = worker.work_once
 check("a failed attempt", "#{first} then #{worker.work_once}", "retry then idle")
-check("what operators see", jobs.info(id).to_s.sub("##{id} ", ""), "flaky flaky pending attempts=1/3 run_at=#{START + 1000} error=ArgumentError payload=[redacted 6 bytes]")
+check("what operators see", jobs.info(id).to_s.sub("##{id} ", ""),
+  "flaky flaky pending attempts=1/3 run_at=#{START + 1000} error=ArgumentError payload=[redacted 6 bytes]")
 clock.advance(1000)
 flaky.succeed!
 check("after the backoff", worker.work_once, :done)
