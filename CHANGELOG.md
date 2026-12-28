@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- String literals are frozen in every file on CRuby too, as they always are on Spinel.
+
 ## 0.3.3 (2026-12-28)
 
 - The code is formatted with [spin-lint](https://github.com/rubyspins/spin-lint). The gem's behavior does not change.

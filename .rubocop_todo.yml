@@ -75,21 +75,6 @@ Style/ConcatArrayLiterals:
   Exclude:
     - 'lib/spin_jobs.rb'
 
-# This cop supports unsafe autocorrection (--autocorrect-all).
-# Configuration parameters: EnforcedStyle.
-# SupportedStyles: always, always_true, never
-Style/FrozenStringLiteralComment:
-  Exclude:
-    - 'bin/verify'
-    - 'check.rb'
-    - 'check_postgres.rb'
-    - 'examples/plain.rb'
-    - 'examples/shop.rb'
-    - 'lib/spin_jobs.rb'
-    - 'lib/spin_jobs/road_cli.rb'
-    - 'lib/spin_jobs/version.rb'
-    - 'spin-jobs.gemspec'
-
 # Configuration parameters: AllowedVariables.
 Style/GlobalVars:
   Exclude:
