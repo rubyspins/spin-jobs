@@ -20,6 +20,9 @@ env:
   SPINOFF_REF: v0.14.0
   ROAD_REF: v0.14.0
 jobs:
+  lint:
+    uses: rubyspins/.github/.github/workflows/lint.yml@main
+
   test:
     runs-on: ubuntu-24.04
     strategy:

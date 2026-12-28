@@ -35,14 +35,17 @@ module SpinJobs
   # are safe in operator views, logs and headers without coupling to any web framework.
   def self.valid_correlation_id?(value)
     return false unless value.is_a?(String)
+
     len = value.bytesize
     return false if len == 0 || len > CORRELATION_ID_MAX_BYTES
+
     i = 0
     while i < len
       b = value.getbyte(i)
       ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
            b == 45 || b == 46 || b == 58 || b == 95 # - . : _
       return false unless ok
+
       i += 1
     end
     true
@@ -224,6 +227,7 @@ module SpinJobs
     # BATCH rows per statement, in one transaction (a savepoint inside the caller's).
     def enqueue_many(handler, keys, payloads, version: 1, run_at_ms: nil, max_attempts: 5, correlation_id: nil)
       raise ArgumentError, "#{keys.length} keys but #{payloads.length} payloads" if keys.length != payloads.length
+
       check_options(max_attempts, correlation_id)
       now = @clock.now_ms
       due = run_at_ms.nil? ? now : run_at_ms
@@ -313,8 +317,9 @@ module SpinJobs
     def record_failure(job, message, permanent: false, delay_ms: 0, kind: nil)
       now = @clock.now_ms
       attempts = @db.single_value("SELECT attempts FROM spin_jobs WHERE id = ? AND state = 'running' AND lease_token = ?",
-                                  [job.id, job.token])
+        [job.id, job.token])
       return false if attempts.nil?
+
       max = @db.single_value("SELECT max_attempts FROM spin_jobs WHERE id = ?", [job.id])
       final = permanent || attempts >= max
       state = final ? FAILED : PENDING
@@ -363,29 +368,27 @@ module SpinJobs
     def list(state, limit = 50, reveal: false)
       found = []
       @db.each_values("SELECT #{INFO_COLUMNS} FROM spin_jobs WHERE state = ? ORDER BY run_at, id LIMIT ?",
-                      [state, limit]) { |r| found << Info.new(r, reveal) }
+        [state, limit]) { |r| found << Info.new(r, reveal) }
       found
     end
 
     # Job counts by state, every state listed.
     def counts
-      result = {PENDING => 0, RUNNING => 0, DONE => 0, FAILED => 0}
+      result = { PENDING => 0, RUNNING => 0, DONE => 0, FAILED => 0 }
       @db.each_values("SELECT state, count(*) FROM spin_jobs GROUP BY state", []) { |r| result[r[0].to_s] = r[1].to_i }
       result
     end
 
     # Deletes done jobs last changed before the cutoff; returns how many.
-    def prune_done(older_than_ms)
-      @db.write("DELETE FROM spin_jobs WHERE state = 'done' AND updated_at < ?", [@clock.now_ms - older_than_ms])
-    end
+    def prune_done(older_than_ms) = @db.write("DELETE FROM spin_jobs WHERE state = 'done' AND updated_at < ?", [@clock.now_ms - older_than_ms])
 
     private
 
     def check_options(max_attempts, correlation_id)
       raise ArgumentError, "max_attempts must be at least 1" if max_attempts < 1
-      if !correlation_id.nil? && !SpinJobs.valid_correlation_id?(correlation_id)
-        raise ArgumentError, "invalid correlation_id: #{correlation_id.inspect}"
-      end
+      return unless !correlation_id.nil? && !SpinJobs.valid_correlation_id?(correlation_id)
+
+      raise ArgumentError, "invalid correlation_id: #{correlation_id.inspect}"
     end
 
     # Unique enough across processes and claims: pid, time, a per-queue counter, randomness.
@@ -404,6 +407,7 @@ module SpinJobs
     # SpinJobs::Permanent to fail the job without further attempts.
     def register(name, handler)
       raise ArgumentError, "handler #{name} is already registered" if @handlers.key?(name)
+
       @handlers[name] = handler
       self
     end
@@ -428,7 +432,6 @@ module SpinJobs
 
   # Takes jobs from a queue and runs their handlers, one at a time.
   class Worker
-
     # settle_ms: how long to keep retrying the write that records a job's result while
     # the database is busy. The handler has already run then, so it is never run again
     # in place; past settle_ms (time between retries, each retry also waits the
@@ -460,6 +463,7 @@ module SpinJobs
         return :busy
       end
       return :idle if job.nil?
+
       emit_event("start", job, "")
       handler = @registry[job.handler]
       if handler.nil?
@@ -491,6 +495,7 @@ module SpinJobs
       limit.times do
         outcome = work_once
         break if outcome == :idle || outcome == :busy
+
         ran += 1
       end
       ran
@@ -503,6 +508,7 @@ module SpinJobs
       until @stopping
         result = work_once
         next unless result == :idle || result == :busy
+
         slept = 0
         while slept < @poll_ms && !@stopping
           sleep 0.05
@@ -517,7 +523,7 @@ module SpinJobs
     private
 
     def settle_failure(job, message, kind, permanent, delay_ms)
-      state = settle { @queue.record_failure(job, message, permanent: permanent, delay_ms: delay_ms, kind: kind) }
+      state = settle { @queue.record_failure(job, message, permanent:, delay_ms:, kind:) }
       if state.nil?
         emit_event("unrecorded", job, kind)
         return :unrecorded
@@ -534,6 +540,7 @@ module SpinJobs
     def emit_event(event, job, detail)
       cb = @on_event
       return if cb.nil?
+
       cb.call(event, job, detail)
     rescue StandardError
       nil
@@ -544,13 +551,12 @@ module SpinJobs
     def settle
       waited = 0
       loop do
-        begin
-          return yield
-        rescue Spinoff::DatabaseBusy
-          return nil if waited >= @settle_ms
-          sleep 0.05
-          waited += 50
-        end
+        return yield
+      rescue Spinoff::DatabaseBusy
+        return nil if waited >= @settle_ms
+
+        sleep 0.05
+        waited += 50
       end
     end
   end
