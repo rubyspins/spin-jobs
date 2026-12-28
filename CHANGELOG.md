@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.3 (2026-12-28)
+
+- The code is formatted with [spin-lint](https://github.com/rubyspins/spin-lint). The gem's behavior does not change.
+
 ## 0.3.2 (2026-12-27)
 
 - `require "spin_jobs/road_cli"` works in apps built with `spin build`.
