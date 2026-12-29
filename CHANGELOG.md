@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Needs Ruby 3.4 or later. Ruby 3.2 has reached the end of its life, and 3.3 does in March 2027.
+
 ## 0.3.4 (2026-12-29)
 
 - String literals are frozen in every file on CRuby too, as they always are on Spinel.
