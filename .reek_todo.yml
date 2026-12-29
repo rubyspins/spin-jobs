@@ -1,0 +1,22 @@
+# What reek found when spin-lint was added. Written by spin-lint --todo: fix and remove, don't add.
+detectors:
+  BooleanParameter:
+    exclude:
+    - SpinJobs::Queue#info
+    - SpinJobs::Queue#list
+    - SpinJobs::Queue#record_failure
+    - SpinJobs::Worker#run
+  LongParameterList:
+    exclude:
+    - SpinJobs::Job#initialize
+    - SpinJobs::Queue#enqueue
+    - SpinJobs::Queue#enqueue_many
+    - SpinJobs::RoadCLI#self.register
+    - SpinJobs::Worker#initialize
+  MissingSafeMethod:
+    exclude:
+    - FlakyHandler
+  TooManyInstanceVariables:
+    exclude:
+    - SpinJobs::Info
+    - SpinJobs::Job

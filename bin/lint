@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# bin/lint [-a | --todo]: the shared rules of Ruby Spins (github.com/rubyspins/spin-lint).
+# -a lets RuboCop fix what it safely can.
+cd "$(dirname "$0")/.." || exit
+exec bundle exec spin-lint "$@"

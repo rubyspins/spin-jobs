@@ -12,7 +12,7 @@ $failures = 0
 def check(label, actual, expected)
   ok = actual == expected
   $failures += 1 unless ok
-  puts "#{ok ? "ok  " : "FAIL"} #{label}: #{actual}#{ok ? "" : " (expected #{expected})"}"
+  puts "#{ok ? "ok  " : "FAIL"} #{label}: #{actual}#{" (expected #{expected})" unless ok}"
 end
 
 class LogHandler
@@ -37,8 +37,38 @@ class RejectHandler
   def perform(_job) = raise(SpinJobs::Permanent, "address does not exist")
 end
 
+def drop_tables
+  db = Spinoff.postgres(URL)
+  db.run("DROP TABLE IF EXISTS spin_jobs, spin_jobs_schema, bookings, work_log")
+  db.close
+end
+
+def install_when_told(start)
+  db = Spinoff.postgres(URL)
+  start.read(1)
+  SpinJobs.install(db)
+  db.close
+  exit!(0)
+end
+
+# Two processes boot at once on a database without the tables. How many of them succeed.
+def boot_two
+  drop_tables
+  start, told = IO.pipe
+  pids = Array.new(2) { fork { install_when_told(start) } }
+  sleep 0.05 # both connect first
+  told.write("gg")
+  told.close
+  pids.count { |pid| Process.wait2(pid)[1].success? }
+end
+
+drop_tables
+installed = 0
+20.times { installed += boot_two }
+check("installs at the same time", installed, 40)
+
+drop_tables
 db = Spinoff.postgres(URL)
-db.run("DROP TABLE IF EXISTS spin_jobs, spin_jobs_schema, bookings, work_log")
 db.run("CREATE TABLE bookings (id BIGSERIAL PRIMARY KEY, guest TEXT NOT NULL)")
 db.run("CREATE TABLE work_log (job_id BIGINT NOT NULL, worker TEXT NOT NULL)")
 2.times { SpinJobs.install(db) }
@@ -112,7 +142,8 @@ worker = SpinJobs::Worker.new(jobs, registry)
 id = jobs.enqueue("flaky", "flaky", "secret", max_attempts: 3)
 first = worker.work_once
 check("a failed attempt", "#{first} then #{worker.work_once}", "retry then idle")
-check("what operators see", jobs.info(id).to_s.sub("##{id} ", ""), "flaky flaky pending attempts=1/3 run_at=#{START + 1000} error=ArgumentError payload=[redacted 6 bytes]")
+check("what operators see", jobs.info(id).to_s.sub("##{id} ", ""),
+  "flaky flaky pending attempts=1/3 run_at=#{START + 1000} error=ArgumentError payload=[redacted 6 bytes]")
 clock.advance(1000)
 flaky.succeed!
 check("after the backoff", worker.work_once, :done)
@@ -133,50 +164,57 @@ check("the late finish is refused", "#{jobs.finish(dead)} #{jobs.finish(again)}"
 jobs.enqueue_many("log", Array.new(12) { |i| "drain-#{i}" }, Array.new(12, "x"))
 check("drain stops at its limit, then when idle", "#{worker.drain(10)} #{worker.drain(10)}", "10 2")
 
-jobs.enqueue_many("log", Array.new(5) { |i| "batch-#{i}" }, Array.new(5, "x"))
-batch = jobs.claim_batch(3, 1000)
-check("pg claim_batch count", batch.length, 3)
-check("pg finish_many", jobs.finish_many(batch).all?, true)
-rest = jobs.claim_batch(5, 1000)
-check("pg claim_batch remainder", rest.length, 2)
-check("pg finish_many remainder", jobs.finish_many(rest).all?, true)
+# How long the block takes, in milliseconds.
+def time_ms
+  start = Process.clock_gettime(Process::CLOCK_MONOTONIC, :millisecond)
+  yield
+  Process.clock_gettime(Process::CLOCK_MONOTONIC, :millisecond) - start
+end
 
-# LISTEN/NOTIFY wakes an idle worker much faster than poll_ms (and rollback sends nothing).
-before_done = jobs.counts["done"]
-notify_pid = fork do
-  wdb = Spinoff.postgres(URL)
-  wq = SpinJobs::Queue.new(wdb, SpinJobs::ManualClock.new(START + 10_000))
-  wreg = SpinJobs::Registry.new.register("log", LogHandler.new(wdb, "notify"))
-  w = SpinJobs::Worker.new(wq, wreg, poll_ms: 5000)
-  w.run(trap_term: true)
-  wdb.close
-  exit!(0)
-end
-sleep 0.25
-t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-# Rolled-back enqueue must not leave a job
-begin
-  db.transaction do
-    jobs.enqueue("notify-rb", "log", "nope")
-    raise ArgumentError, "rollback"
+def idle_worker
+  fork do
+    worker_db = Spinoff.postgres(URL)
+    registry = SpinJobs::Registry.new.register("log", LogHandler.new(worker_db, "woken"))
+    SpinJobs::Worker.new(SpinJobs::Queue.new(worker_db, SpinJobs::ManualClock.new(START + 10_000)), registry, poll_ms: 5000).run
+    worker_db.close
+    exit!(0)
   end
-rescue ArgumentError
 end
-# Committed enqueue wakes the worker immediately
-jobs.enqueue("notify-ok", "log", "yes")
-woke_fast = false
-40.times do
-  if jobs.counts["done"] == before_done + 1
-    woke_fast = true
-    break
+
+def stop_worker(pid)
+  Process.kill("TERM", pid)
+  Process.wait(pid)
+end
+
+def at_once(took) = took < 500 ? "at once" : "late"
+
+# An idle worker is woken by a new job. Without that it would look again after a second or more.
+def woken_after(db, jobs, key)
+  before = jobs.counts["done"]
+  pid = idle_worker
+  sleep 1.5
+  took = time_ms do
+    db.transaction { yield key }
+    sleep 0.01 until jobs.counts["done"] > before || Process.clock_gettime(Process::CLOCK_MONOTONIC) > DEADLINE
   end
-  sleep 0.025
+  "#{at_once(took)}, stops #{at_once(time_ms { stop_worker(pid) })}"
 end
-wake_elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
-Process.kill("TERM", notify_pid)
-Process.wait2(notify_pid)
-check("pg notify wakes idle worker under 1s (poll_ms=5000)", woke_fast && wake_elapsed < 1.0, true)
-check("pg notify ignored rolled-back job", jobs.counts["pending"], 0)
+
+DEADLINE = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 30
+never = -> { false }
+check("a new job wakes a worker", woken_after(db, jobs, "wake-1") { |key| jobs.enqueue(key, "log", "x") }, "at once, stops at once")
+check("so does a batch", woken_after(db, jobs, "wake-2") { |key| jobs.enqueue_many("log", [key], ["x"]) }, "at once, stops at once")
+
+took = time_ms { check("nothing new", jobs.wait_for_work(200, never), false) }
+check("waits its time", took >= 200 && took < 1000, true)
+took = time_ms { check("told to stop", jobs.wait_for_work(5000, -> { true }), false) }
+check("without waiting", took < 1000, true)
+quiet = SpinJobs::Queue.new(db, clock, notify: false)
+check("notify: false", "#{quiet.notify?} #{jobs.notify?}", "false true")
+quiet.enqueue("unannounced", "log", "x")
+took = time_ms { check("a job from before it listened", jobs.wait_for_work(5000, never), true) }
+check("is found soon", took < 1000, true)
+check("and runs", worker.work_once, :done)
 
 db.run("DROP TABLE spin_jobs, spin_jobs_schema, bookings, work_log")
 db.close

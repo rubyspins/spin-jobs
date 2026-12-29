@@ -1,6 +1,6 @@
 #!/bin/sh
-# Runs check.rb on CRuby, compiles the same file with Spinel twice and diffs each binary's
-# output against CRuby's. Each run must also pass its own assertions.
+# Runs check.rb and check_recurring.rb on CRuby, compiles each with Spinel twice and diffs each
+# binary's output against CRuby's. Each run must also pass its own assertions.
 #
 #   native: no signatures at all (--no-inline-rbs), Spinel's own inference.
 #   rbs:    seeded with sig/ (--rbs sig), refused at compile time if the code contradicts
@@ -9,13 +9,14 @@
 #
 #   SPINEL_ROOT=/path/to/spinel SPINOFF_LIB=/path/to/spinoff/lib bin/check
 #
-# SPINOFF_LIB is the lib directory of a spin-off checkout at v0.12.0 or later. With
+# SPINOFF_LIB is the lib directory of a spin-off checkout at v0.9.0 or later. With
 # ROAD_LIB (Road 0.4.3 or later) it also runs the shop example (examples/shop.rb, its
 # jobs commands on Road::CLI) through examples/transcript.sh on CRuby and as both builds.
 set -eu
+export RUBYOPT="--enable-frozen-string-literal ${RUBYOPT:-}" # as Spinel does
 cd "$(dirname "$0")/.."
 : "${SPINEL_ROOT:?set SPINEL_ROOT to a built Spinel checkout}"
-: "${SPINOFF_LIB:?set SPINOFF_LIB to the lib directory of spin-off v0.12.0 or later}"
+: "${SPINOFF_LIB:?set SPINOFF_LIB to the lib directory of spin-off v0.9.0 or later}"
 export LANG="${LANG:-en_US.UTF-8}"
 mkdir -p build
 
@@ -23,8 +24,6 @@ echo "spinel $("$SPINEL_ROOT/bin/spinel" --version) at $(git -C "$SPINEL_ROOT" r
 echo "spin-off $(ruby -I "$SPINOFF_LIB" -e 'require "spinoff/version"; print Spinoff::VERSION'), $(ruby -v)"
 
 status=0
-ruby -I "$SPINOFF_LIB" check.rb build/data-ruby > build/check-ruby.txt 2>&1 || status=1
-echo "ruby:   $(tail -n 1 build/check-ruby.txt)"
 
 build() { # name source spinel-flags...
   name=$1
@@ -45,21 +44,30 @@ build() { # name source spinel-flags...
 RBS_FLAGS="--rbs sig --strict-rbs"
 RBS_CC="--cc=${CC:-cc} -DSP_RBS_CHECK"
 
-for kind in native rbs; do
-  if [ "$kind" = native ]; then
-    build check-native check.rb --no-inline-rbs || { status=1; continue; }
-  else
-    build check-rbs check.rb $RBS_FLAGS "$RBS_CC" || { status=1; continue; }
-  fi
-  "build/check-$kind" "build/data-$kind" > "build/check-$kind.txt" 2>&1 || status=1
-  echo "$kind: $(tail -n 1 "build/check-$kind.txt")"
-  if diff build/check-ruby.txt "build/check-$kind.txt" > "build/check-$kind.diff"; then
-    echo "parity ($kind): outputs identical ($(($(wc -l < build/check-ruby.txt) + 0)) lines)"
-  else
-    echo "parity ($kind): outputs differ (build/check-$kind.diff)"
-    status=1
-  fi
-done
+run_check() { # source: runs it on CRuby and as both builds, and compares their outputs
+  file=$1
+  stem=${file%.rb}
+  ruby -I lib -I "$SPINOFF_LIB" "$file" "build/$stem-data-ruby" > "build/$stem-ruby.txt" 2>&1 || status=1
+  echo "$stem ruby:   $(tail -n 1 "build/$stem-ruby.txt")"
+  for kind in native rbs; do
+    if [ "$kind" = native ]; then
+      build "$stem-native" "$file" --no-inline-rbs || { status=1; continue; }
+    else
+      build "$stem-rbs" "$file" $RBS_FLAGS "$RBS_CC" || { status=1; continue; }
+    fi
+    "build/$stem-$kind" "build/$stem-data-$kind" > "build/$stem-$kind.txt" 2>&1 || status=1
+    echo "$stem $kind: $(tail -n 1 "build/$stem-$kind.txt")"
+    if diff "build/$stem-ruby.txt" "build/$stem-$kind.txt" > "build/$stem-$kind.diff"; then
+      echo "$stem parity ($kind): outputs identical ($(($(wc -l < "build/$stem-ruby.txt") + 0)) lines)"
+    else
+      echo "$stem parity ($kind): outputs differ (build/$stem-$kind.diff)"
+      status=1
+    fi
+  done
+}
+
+run_check check.rb
+run_check check_recurring.rb
 
 if [ -n "${ROAD_LIB:-}" ]; then
   mkdir -p build/shop-ruby

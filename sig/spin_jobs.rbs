@@ -27,7 +27,8 @@ module SpinJobs
     def write: (String sql, Array[untyped] binds) -> Integer
     def each_values: (String sql, Array[untyped] binds) { (Array[untyped] values) -> void } -> nil
     def last_insert_id: () -> Integer
-    def listen: (String channels, ?timeout: Float?) -> untyped
+    def notify: (String channel) -> nil
+    def listen: (String channel, timeout: Float, loop: ^() -> Symbol) { () -> void } -> String?
   end
 
   # A clock in whole milliseconds; SystemClock and ManualClock are two.
@@ -117,24 +118,22 @@ module SpinJobs
   class Queue
     INFO_COLUMNS: String
     NEXT_DUE: String
-    CLAIM_SKIPPING: String
-    CLAIM_BATCH_PG: String
-    CLAIM_ONE_SQLITE: String
-    EXPIRE_STALE: String
     BATCH: Integer
     INSERT_HEAD: String
     INSERT_ROW: String
     INSERT_TAIL: String
     INSERT_ONE: String
-    INSERT_ONE_PG_NOTIFY: String
+    INSERT_AND_NOTIFY: String
     INSERT_BATCH: String
 
     attr_reader clock: _Clock
 
     def initialize: (_Database db, ?_Clock clock, ?Backoff backoff, ?notify: bool) -> void
-    def postgres?: () -> bool
+
     def notify?: () -> bool
-    def wait_for_work: (Integer timeout_ms) -> bool
+
+    # Waits for a job to be announced (PostgreSQL only). True when there may be work.
+    def wait_for_work: (Integer timeout_ms, ^() -> bool stopping) -> bool
 
     # The new job's id, or nil for a duplicate key. Raises ArgumentError for max_attempts
     # below 1 or an invalid correlation_id.
@@ -149,14 +148,8 @@ module SpinJobs
     # The next due job, claimed, or nil.
     def claim: (Integer lease_ms) -> Job?
 
-    # Claims up to limit due jobs in one transaction.
-    def claim_batch: (Integer limit, Integer lease_ms) -> Array[Job]
-
     # false when the claim is no longer this one's.
     def finish: (Job job) -> bool
-
-    # Marks multiple claimed jobs done in one transaction; false entries were stale.
-    def finish_many: (Array[Job] jobs) -> Array[bool]
 
     # The state written (PENDING or FAILED), or false when the claim is stale.
     def record_failure: (Job job, String message, ?permanent: bool, ?delay_ms: Integer, ?kind: String?) -> (String | false)
@@ -200,8 +193,8 @@ module SpinJobs
 
   # Takes jobs from a queue and runs their handlers, one at a time.
   class Worker
-    def initialize: (Queue queue, Registry registry, ?lease_ms: Integer, ?poll_ms: Integer, ?min_poll_ms: Integer?,
-                     ?settle_ms: Integer, ?on_event: _EventSink?) -> void
+    def initialize: (Queue queue, Registry registry, ?lease_ms: Integer, ?poll_ms: Integer, ?settle_ms: Integer,
+                     ?on_event: _EventSink?) -> void
 
     # :idle, :busy, :done, :retry, :failed, :stale or :unrecorded.
     def work_once: () -> Symbol
@@ -209,21 +202,9 @@ module SpinJobs
     # Runs up to limit due jobs, stopping on :idle or :busy; returns how many ran.
     def drain: (?Integer limit) -> Integer
 
-    # Works until stop (or SIGTERM, if trap_term).
+    # Works until stop (or SIGTERM or Ctrl-C, if trap_term).
     def run: (?trap_term: bool) -> nil
 
-    def stop: () -> bool
-  end
-
-  # Optional (spin_jobs/pool): bounded concurrent worker pool with a connection per worker.
-  class Pool
-    attr_reader concurrency: Integer
-
-    def initialize: (Registry registry, ?concurrency: Integer, ?clock: _Clock, ?backoff: Backoff,
-                     ?lease_ms: Integer, ?poll_ms: Integer, ?min_poll_ms: Integer?, ?settle_ms: Integer,
-                     ?notify: bool, ?on_event: _EventSink?) { () -> _Database } -> void
-    def run: (?trap_term: bool) -> nil
-    def drain: (?Integer limit) -> Integer
     def stop: () -> bool
   end
 

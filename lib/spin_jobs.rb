@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 # SpinJobs: durable jobs in the app's own SQLite or PostgreSQL database, through spin-off.
 # Runs on CRuby and as a Spinel native binary.
 #
@@ -30,20 +32,24 @@ module SpinJobs
   RUNNING = "running"
   DONE = "done"
   FAILED = "failed"
+  # On PostgreSQL a new job that is already due is announced here when its transaction commits.
   NOTIFY_CHANNEL = "spin_jobs_ready"
 
   # Bounded safe ASCII allowlist (1..128 bytes of [A-Za-z0-9._:-]) so correlation IDs
   # are safe in operator views, logs and headers without coupling to any web framework.
   def self.valid_correlation_id?(value)
     return false unless value.is_a?(String)
+
     len = value.bytesize
     return false if len == 0 || len > CORRELATION_ID_MAX_BYTES
+
     i = 0
     while i < len
       b = value.getbyte(i)
       ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
            b == 45 || b == 46 || b == 58 || b == 95 # - . : _
       return false unless ok
+
       i += 1
     end
     true
@@ -55,6 +61,8 @@ module SpinJobs
   # schema than this code knows.
   def self.install(db)
     db.transaction(immediate: true) do
+      # On PostgreSQL two processes can both find the tables missing, and one of them then fails.
+      db.advisory_lock("spin_jobs.install") if db.dialect.name == "postgres"
       db.run(<<~SQL)
         CREATE TABLE IF NOT EXISTS spin_jobs_schema (version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS spin_jobs (
@@ -183,7 +191,8 @@ module SpinJobs
     INSERT_ROW = "(?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)"
     INSERT_TAIL = " ON CONFLICT (key) DO NOTHING"
     INSERT_ONE = "#{INSERT_HEAD}#{INSERT_ROW}#{INSERT_TAIL}"
-    INSERT_ONE_PG_NOTIFY = "WITH ins AS (#{INSERT_ONE} RETURNING id) SELECT id, pg_notify('#{NOTIFY_CHANNEL}', '') FROM ins"
+    INSERT_AND_NOTIFY = "WITH added AS (#{INSERT_ONE} RETURNING id) " \
+                        "SELECT id, pg_notify('#{NOTIFY_CHANNEL}', '') FROM added"
     INSERT_BATCH = "#{INSERT_HEAD}#{Array.new(BATCH, INSERT_ROW).join(", ")}#{INSERT_TAIL}"
     # The next due job's candidates: the earliest due pending job and the earliest running
     # job whose lease expired, by (run_at, id). Each side is one LIMIT 1 seek on spin_jobs_due,
@@ -199,21 +208,10 @@ module SpinJobs
                      "ORDER BY run_at, id LIMIT 1 FOR UPDATE SKIP LOCKED) " \
                      "RETURNING id, key, handler, payload, payload_version, attempts, correlation_id"
 
-    CLAIM_BATCH_PG = "UPDATE spin_jobs SET state = 'running', attempts = attempts + 1, lease_token = ?, lease_until = ?, updated_at = ? " \
-                     "WHERE id IN (SELECT id FROM spin_jobs WHERE (state = 'pending' AND run_at <= ?) OR (state = 'running' AND lease_until <= ?) " \
-                     "ORDER BY run_at, id LIMIT ? FOR UPDATE SKIP LOCKED) " \
-                     "RETURNING id, key, handler, payload, payload_version, attempts, correlation_id"
-
-    CLAIM_ONE_SQLITE = "UPDATE spin_jobs SET state = 'running', attempts = attempts + 1, lease_token = ?, lease_until = ?, updated_at = ? " \
-                       "WHERE id = ? RETURNING id, key, handler, payload, payload_version, attempts, correlation_id"
-
-    EXPIRE_STALE = "UPDATE spin_jobs SET state = 'failed', lease_token = NULL, lease_until = NULL, " \
-                   "last_error = 'lease expired after the last attempt', last_error_kind = 'lease expired after the last attempt', " \
-                   "updated_at = ? " \
-                   "WHERE state = 'running' AND lease_until <= ? AND attempts >= max_attempts"
-
     attr_reader :clock
 
+    # notify: false neither announces new jobs nor listens for them (PostgreSQL only).
+    # :reek:BooleanParameter
     def initialize(db, clock = SystemClock.new, backoff = Backoff.new, notify: true)
       @db = db
       @postgres = db.dialect.name == "postgres"
@@ -223,16 +221,23 @@ module SpinJobs
       @serial = 0
     end
 
-    def postgres? = @postgres
+    # Whether an idle worker is woken by a new job instead of polling for it.
     def notify? = @notify
 
-    # Waits up to timeout_ms for a PostgreSQL readiness notification. Returns true if woken
-    # early by a notification, false on timeout or when notifications are disabled.
-    def wait_for_work(timeout_ms)
-      return false unless @notify && timeout_ms > 0
-      !@db.listen(NOTIFY_CHANNEL, timeout: timeout_ms / 1000.0).nil?
-    rescue Spinoff::Error
-      false
+    # Waits until a job is announced, timeout_ms pass or stopping answers true. Call it outside a
+    # transaction, on a queue with notify?. True when there may be work.
+    def wait_for_work(timeout_ms, stopping)
+      slice = [timeout_ms, 50].min
+      waited = 0
+      found = false
+      again = lambda do
+        # A job committed before this connection listened was not announced to it.
+        found = due? if waited.zero? && !found
+        waited += slice
+        found || waited >= timeout_ms || stopping.call ? :stop : :wait
+      end
+      @db.listen(NOTIFY_CHANNEL, timeout: slice / 1000.0, loop: again) { found = true }
+      found
     end
 
     # Adds a job unless one with key exists. Returns its id, or nil for a duplicate key.
@@ -243,7 +248,7 @@ module SpinJobs
       check_options(max_attempts, correlation_id)
       now = @clock.now_ms
       due = run_at_ms.nil? ? now : run_at_ms
-      sql = (@notify && due <= now) ? INSERT_ONE_PG_NOTIFY : "#{INSERT_ONE} RETURNING id"
+      sql = @notify && due <= now ? INSERT_AND_NOTIFY : "#{INSERT_ONE} RETURNING id"
       id = @db.single_value(sql, [key, handler, payload, version, due, max_attempts, now, now, correlation_id])
       id.nil? ? nil : id.to_i
     end
@@ -253,6 +258,7 @@ module SpinJobs
     # BATCH rows per statement, in one transaction (a savepoint inside the caller's).
     def enqueue_many(handler, keys, payloads, version: 1, run_at_ms: nil, max_attempts: 5, correlation_id: nil)
       raise ArgumentError, "#{keys.length} keys but #{payloads.length} payloads" if keys.length != payloads.length
+
       check_options(max_attempts, correlation_id)
       now = @clock.now_ms
       due = run_at_ms.nil? ? now : run_at_ms
@@ -273,9 +279,7 @@ module SpinJobs
           added += @db.write(INSERT_ONE, [keys[i], handler, payloads[i], version, due, max_attempts, now, now, correlation_id])
           i += 1
         end
-        if @notify && added > 0 && due <= now
-          @db.single_value("SELECT pg_notify(?, '')", [NOTIFY_CHANNEL])
-        end
+        @db.notify(NOTIFY_CHANNEL) if @notify && added.positive? && due <= now
       end
       added
     end
@@ -289,7 +293,13 @@ module SpinJobs
       token = next_token(now)
       job = nil
       @db.transaction(immediate: true) do
-        @db.write(EXPIRE_STALE, [now, now])
+        @db.write(
+          "UPDATE spin_jobs SET state = 'failed', lease_token = NULL, lease_until = NULL, " \
+          "last_error = 'lease expired after the last attempt', last_error_kind = 'lease expired after the last attempt', " \
+          "updated_at = ? " \
+          "WHERE state = 'running' AND lease_until <= ? AND attempts >= max_attempts",
+          [now, now]
+        )
         if @postgres
           @db.each_values(CLAIM_SKIPPING, [token, now + lease_ms, now, now, now]) do |r|
             job = Job.new(r[0].to_i, r[1], r[2], r[3], r[4].to_i, r[5].to_i, token, r[6])
@@ -306,54 +316,17 @@ module SpinJobs
           end
         end
         unless id.nil?
-          @db.each_values(CLAIM_ONE_SQLITE, [token, now + lease_ms, now, id]) do |r|
+          @db.write(
+            "UPDATE spin_jobs SET state = 'running', attempts = attempts + 1, lease_token = ?, lease_until = ?, updated_at = ? " \
+            "WHERE id = ?",
+            [token, now + lease_ms, now, id]
+          )
+          @db.each_values("SELECT id, key, handler, payload, payload_version, attempts, correlation_id FROM spin_jobs WHERE id = ?", [id]) do |r|
             job = Job.new(r[0].to_i, r[1], r[2], r[3], r[4].to_i, r[5].to_i, token, r[6])
           end
         end
       end
       job
-    end
-
-    # Claims up to limit due jobs in one short transaction, ordered by (run_at, id).
-    # Pass the caller's free worker capacity so jobs are never reserved without a worker ready.
-    def claim_batch(limit, lease_ms)
-      return [] if limit <= 0
-      if limit == 1
-        one = claim(lease_ms)
-        return one.nil? ? [] : [one]
-      end
-      now = @clock.now_ms
-      token = next_token(now)
-      jobs = []
-      @db.transaction(immediate: true) do
-        @db.write(EXPIRE_STALE, [now, now])
-        if @postgres
-          @db.each_values(CLAIM_BATCH_PG, [token, now + lease_ms, now, now, now, limit]) do |r|
-            jobs << Job.new(r[0].to_i, r[1], r[2], r[3], r[4].to_i, r[5].to_i, token, r[6])
-          end
-          next
-        end
-        candidates = []
-        @db.each_values(
-          "SELECT id, run_at FROM spin_jobs WHERE state = 'pending' AND run_at <= ? ORDER BY run_at, id LIMIT ?",
-          [now, limit]
-        ) { |r| candidates << [r[1].to_i, r[0].to_i] }
-        @db.each_values(
-          "SELECT id, run_at FROM spin_jobs WHERE state = 'running' AND lease_until <= ? ORDER BY run_at, id LIMIT ?",
-          [now, limit]
-        ) { |r| candidates << [r[1].to_i, r[0].to_i] }
-        candidates.sort! { |a, b| a[0] == b[0] ? a[1] <=> b[1] : a[0] <=> b[0] }
-        take = candidates.length < limit ? candidates.length : limit
-        i = 0
-        while i < take
-          id = candidates[i][1]
-          @db.each_values(CLAIM_ONE_SQLITE, [token, now + lease_ms, now, id]) do |r|
-            jobs << Job.new(r[0].to_i, r[1], r[2], r[3], r[4].to_i, r[5].to_i, token, r[6])
-          end
-          i += 1
-        end
-      end
-      jobs
     end
 
     # Marks a claimed job done. False when the claim is no longer this one's: its lease
@@ -367,29 +340,6 @@ module SpinJobs
       ) == 1
     end
 
-    # Marks multiple claimed jobs done in one transaction. Returns an Array of booleans
-    # in the same order as jobs (false for any stale claim).
-    def finish_many(jobs)
-      return [] if jobs.empty?
-      now = @clock.now_ms
-      results = []
-      @db.transaction(immediate: true) do
-        i = 0
-        while i < jobs.length
-          j = jobs[i]
-          ok = @db.write(
-            "UPDATE spin_jobs SET state = 'done', lease_token = NULL, lease_until = NULL, last_error = NULL, " \
-            "last_error_kind = NULL, updated_at = ? " \
-            "WHERE id = ? AND state = 'running' AND lease_token = ?",
-            [now, j.id, j.token]
-          ) == 1
-          results << ok
-          i += 1
-        end
-      end
-      results
-    end
-
     # Records a failed attempt: due again after the backoff delay, or failed for good after
     # max_attempts (or at once when permanent). False when the claim is stale. Returns the
     # state written otherwise.
@@ -398,19 +348,14 @@ module SpinJobs
     # when message may hold private data and there is nothing safer to show.
     def record_failure(job, message, permanent: false, delay_ms: 0, kind: nil)
       now = @clock.now_ms
-      attempts = nil
-      max = 0
-      @db.each_values(
-        "SELECT attempts, max_attempts FROM spin_jobs WHERE id = ? AND state = 'running' AND lease_token = ?",
-        [job.id, job.token]
-      ) do |r|
-        attempts = r[0].to_i
-        max = r[1].to_i
-      end
+      attempts = @db.single_value("SELECT attempts FROM spin_jobs WHERE id = ? AND state = 'running' AND lease_token = ?",
+        [job.id, job.token])
       return false if attempts.nil?
+
+      max = @db.single_value("SELECT max_attempts FROM spin_jobs WHERE id = ?", [job.id])
       final = permanent || attempts >= max
       state = final ? FAILED : PENDING
-      wait = @backoff.delay_ms(attempts)
+      wait = @backoff.delay_ms(Integer(attempts))
       wait = delay_ms if delay_ms > wait
       due = final ? now : now + wait
       changed = @db.write(
@@ -455,29 +400,29 @@ module SpinJobs
     def list(state, limit = 50, reveal: false)
       found = []
       @db.each_values("SELECT #{INFO_COLUMNS} FROM spin_jobs WHERE state = ? ORDER BY run_at, id LIMIT ?",
-                      [state, limit]) { |r| found << Info.new(r, reveal) }
+        [state, limit]) { |r| found << Info.new(r, reveal) }
       found
     end
 
     # Job counts by state, every state listed.
     def counts
-      result = {PENDING => 0, RUNNING => 0, DONE => 0, FAILED => 0}
+      result = { PENDING => 0, RUNNING => 0, DONE => 0, FAILED => 0 }
       @db.each_values("SELECT state, count(*) FROM spin_jobs GROUP BY state", []) { |r| result[r[0].to_s] = r[1].to_i }
       result
     end
 
     # Deletes done jobs last changed before the cutoff; returns how many.
-    def prune_done(older_than_ms)
-      @db.write("DELETE FROM spin_jobs WHERE state = 'done' AND updated_at < ?", [@clock.now_ms - older_than_ms])
-    end
+    def prune_done(older_than_ms) = @db.write("DELETE FROM spin_jobs WHERE state = 'done' AND updated_at < ?", [@clock.now_ms - older_than_ms])
 
     private
 
+    def due? = !@db.single_value("SELECT 1 FROM spin_jobs WHERE state = 'pending' AND run_at <= ? LIMIT 1", [@clock.now_ms]).nil?
+
     def check_options(max_attempts, correlation_id)
       raise ArgumentError, "max_attempts must be at least 1" if max_attempts < 1
-      if !correlation_id.nil? && !SpinJobs.valid_correlation_id?(correlation_id)
-        raise ArgumentError, "invalid correlation_id: #{correlation_id.inspect}"
-      end
+      return unless !correlation_id.nil? && !SpinJobs.valid_correlation_id?(correlation_id)
+
+      raise ArgumentError, "invalid correlation_id: #{correlation_id.inspect}"
     end
 
     # Unique enough across processes and claims: pid, time, a per-queue counter, randomness.
@@ -496,6 +441,7 @@ module SpinJobs
     # SpinJobs::Permanent to fail the job without further attempts.
     def register(name, handler)
       raise ArgumentError, "handler #{name} is already registered" if @handlers.key?(name)
+
       @handlers[name] = handler
       self
     end
@@ -520,7 +466,6 @@ module SpinJobs
 
   # Takes jobs from a queue and runs their handlers, one at a time.
   class Worker
-
     # settle_ms: how long to keep retrying the write that records a job's result while
     # the database is busy. The handler has already run then, so it is never run again
     # in place; past settle_ms (time between retries, each retry also waits the
@@ -528,14 +473,11 @@ module SpinJobs
     # on_event: optional callable receiving (event_name, job, detail) where event_name is
     # "start", "done", "retry", "failed", "stale", or "unrecorded" and detail is "" or the
     # non-sensitive error kind (never raw payloads or exception messages).
-    def initialize(queue, registry, lease_ms: 60_000, poll_ms: 1000, min_poll_ms: nil, settle_ms: 30_000, on_event: nil)
+    def initialize(queue, registry, lease_ms: 60_000, poll_ms: 1000, settle_ms: 30_000, on_event: nil)
       @queue = queue
       @registry = registry
       @lease_ms = lease_ms
       @poll_ms = poll_ms
-      min_default = poll_ms < 10 ? poll_ms : 10
-      raw_min = min_poll_ms.nil? ? min_default : min_poll_ms
-      @min_poll_ms = raw_min > poll_ms ? poll_ms : (raw_min < 0 ? 0 : raw_min)
       @settle_ms = settle_ms
       @on_event = on_event
       @stopping = false
@@ -555,6 +497,7 @@ module SpinJobs
         return :busy
       end
       return :idle if job.nil?
+
       emit_event("start", job, "")
       handler = @registry[job.handler]
       if handler.nil?
@@ -586,45 +529,33 @@ module SpinJobs
       limit.times do
         outcome = work_once
         break if outcome == :idle || outcome == :busy
+
         ran += 1
       end
       ran
     end
 
-    # Works until stop (or SIGTERM, if trap_term). On PostgreSQL, waits on LISTEN/NOTIFY
-    # with poll_ms as the fallback check interval. On SQLite, polls adaptively starting at
-    # min_poll_ms and backing off exponentially up to poll_ms while idle.
-    # A job already running when asked to stop finishes first.
+    # Works until stop (or SIGTERM or Ctrl-C, if trap_term). With nothing due it waits for a new job
+    # to be announced on PostgreSQL, and at most poll_ms. Elsewhere it looks again after 10 ms, then
+    # 20, 40 and so on up to poll_ms.
+    # A job already running when asked to stop finishes first. A second Ctrl-C quits at once.
     def run(trap_term: true)
-      Signal.trap("TERM") { @stopping = true } if trap_term
-      cur_poll = @min_poll_ms
+      if trap_term
+        Signal.trap("TERM") { @stopping = true }
+        Signal.trap("INT") { @stopping ? exit!(130) : @stopping = true }
+      end
+      first_pause = [10, @poll_ms].min
+      pause = first_pause
+      stopping = -> { @stopping }
       until @stopping
         result = work_once
-        unless result == :idle || result == :busy
-          cur_poll = @min_poll_ms
-          next
-        end
-        if result == :idle && @queue.notify? && @poll_ms > 0
-          waited = 0
-          while waited < @poll_ms && !@stopping
-            rem = @poll_ms - waited
-            slice = rem < 50 ? rem : 50
-            break if @queue.wait_for_work(slice)
-            waited += slice
-          end
+        if result == :idle && @queue.notify?
+          @queue.wait_for_work(@poll_ms, stopping)
+        elsif result == :idle || result == :busy
+          rest(pause)
+          pause = [pause * 2, @poll_ms].min
         else
-          target = result == :busy ? (cur_poll < 50 ? cur_poll : 50) : cur_poll
-          slept = 0
-          while slept < target && !@stopping
-            rem = target - slept
-            step = rem < 50 ? rem : 50
-            sleep(step / 1000.0) if step > 0
-            slept += step
-          end
-          if result == :idle && cur_poll < @poll_ms
-            doubled = cur_poll > 0 ? cur_poll * 2 : 10
-            cur_poll = doubled > @poll_ms ? @poll_ms : doubled
-          end
+          pause = first_pause
         end
       end
       nil
@@ -634,8 +565,18 @@ module SpinJobs
 
     private
 
+    # Sleeps in short steps, to notice a stop.
+    def rest(pause_ms)
+      left = pause_ms
+      while left.positive? && !@stopping
+        step = [left, 50].min
+        sleep(step / 1000.0)
+        left -= step
+      end
+    end
+
     def settle_failure(job, message, kind, permanent, delay_ms)
-      state = settle { @queue.record_failure(job, message, permanent: permanent, delay_ms: delay_ms, kind: kind) }
+      state = settle { @queue.record_failure(job, message, permanent:, delay_ms:, kind:) }
       if state.nil?
         emit_event("unrecorded", job, kind)
         return :unrecorded
@@ -652,6 +593,7 @@ module SpinJobs
     def emit_event(event, job, detail)
       cb = @on_event
       return if cb.nil?
+
       cb.call(event, job, detail)
     rescue StandardError
       nil
@@ -662,13 +604,12 @@ module SpinJobs
     def settle
       waited = 0
       loop do
-        begin
-          return yield
-        rescue Spinoff::DatabaseBusy
-          return nil if waited >= @settle_ms
-          sleep 0.05
-          waited += 50
-        end
+        return yield
+      rescue Spinoff::DatabaseBusy
+        return nil if waited >= @settle_ms
+
+        sleep 0.05
+        waited += 50
       end
     end
   end

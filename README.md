@@ -20,27 +20,15 @@ end                                      # a rollback leaves neither
 
 # The worker process, with its own connection:
 registry = SpinJobs::Registry.new.register("confirm", ConfirmHandler.new)
-SpinJobs::Worker.new(SpinJobs::Queue.new(worker_db), registry).run   # until SIGTERM
+SpinJobs::Worker.new(SpinJobs::Queue.new(worker_db), registry).run   # until SIGTERM or Ctrl-C
 ```
 
-`db` is a `Spinoff.sqlite` or `Spinoff.postgres` connection with spin-off 0.12.0 or later.
+`db` is a `Spinoff.sqlite` connection, or a `Spinoff.postgres` one with spin-off 0.12.0 or later.
 
-For I/O-bound handlers on CRuby, `require "spin_jobs/pool"` adds `SpinJobs::Pool`, which
-runs a bounded number of worker threads with a separate database connection per worker:
-
-```ruby
-require "spin_jobs/pool"
-
-pool = SpinJobs::Pool.new(registry, concurrency: 4) { Spinoff.postgres(url) }
-pool.run # until SIGTERM
-```
-
-On PostgreSQL, `enqueue` and `enqueue_many` send a transactional `NOTIFY` (`spin_jobs_ready`)
-so listening workers can wake early while still using `poll_ms` as a fallback check. On
-SQLite, `Worker#run` polls adaptively from `min_poll_ms` (default 10 ms) up to `poll_ms`.
-
-`Queue#claim_batch(limit, lease_ms)` and `Queue#finish_many(jobs)` let callers claim and
-finish small batches. Each call has its own transaction. Limit claims to free workers.
+On PostgreSQL a new job wakes an idle worker at once, through `LISTEN`/`NOTIFY`. Pass `notify: false` to
+`SpinJobs::Queue.new` to poll instead, for example behind a pooler that doesn't keep a session. On SQLite an idle worker
+looks again after 10 ms, then ever later up to `poll_ms` (default 1000). Delayed jobs and retries are always found by
+polling.
 
 Inside a periodic supervisor pass (such as `Road::Server#every`), `worker.drain(10)` runs
 up to that many due jobs, stops on `:idle` or `:busy`, and returns how many ran.
@@ -57,6 +45,9 @@ attempt, which runs again after a backoff (1 s, 2 s, 4 s … up to 5 min), up to
 [`examples/plain.rb`](examples/plain.rb) is a complete script.
 [`examples/shop.rb`](examples/shop.rb) is a booking app and its worker in one binary,
 with operator commands on [Spin Road](https://github.com/rubyspins/spin-road)'s CLI.
+[`examples/recurring.rb`](examples/recurring.rb) enqueues a job every so many milliseconds:
+copy it into your app and call `tick` from any number of processes. Each slot is enqueued
+at most once, and downtime is made up with one job. It is tested on SQLite.
 
 ## Guarantees
 
@@ -79,12 +70,11 @@ with operator commands on [Spin Road](https://github.com/rubyspins/spin-road)'s 
 
 ## Limits
 
-- `SpinJobs::Worker` runs one job at a time (use `SpinJobs::Pool` or multiple processes for
-  concurrency).
+- One job at a time per worker process. Run more processes for more throughput.
 - No heartbeat: a handler that overruns its lease is not interrupted and may run twice.
 - A key stays unique until `prune_done` deletes its done job. After that the same key
   can be enqueued again.
-- No priorities, cron, dashboard or databases other than SQLite and PostgreSQL.
+- SpinJobs supports SQLite and PostgreSQL. Priorities, cron and threaded workers are outside its scope.
 
 ## Operating
 
@@ -92,6 +82,9 @@ with operator commands on [Spin Road](https://github.com/rubyspins/spin-road)'s 
 and `#prune_done(older_than_ms)`. With Road, `require "spin_jobs/road_cli"` and
 `SpinJobs::RoadCLI.register(cli, connector, registry)` add `jobs work`, `once`, `counts`,
 `list`, `show`, `retry` and `dismiss`.
+
+For a web dashboard, mount [SpinDash](https://github.com/rubyspins/spin-dash) behind
+your Road app's login to inspect jobs and retry or dismiss failures.
 
 ### Correlation IDs
 
@@ -121,8 +114,8 @@ spinel --strict-require -I "$(lib spin-jobs)/lib" -I "$(lib spin-off)/lib" app.r
 ## Type signatures
 
 The gem ships RBS signatures for its public API in `sig/spin_jobs.rbs`: `SpinJobs.install`,
-`Queue`, `Job`, `Info`, `Registry`, `Worker`, `Pool`, `Backoff`, the two clocks, the errors
-and `RoadCLI.register`. Editors and type checkers that read RBS pick them up from the
+`Queue`, `Job`, `Info`, `Registry`, `Worker`, `Backoff`, the two clocks, the errors and
+`RoadCLI.register`. Editors and type checkers that read RBS pick them up from the
 installed gem, and `rbs -I sig validate` checks them.
 
 Spinel can take them too (`--rbs`). It trusts a signature and emits native code from it,
@@ -146,9 +139,9 @@ handlers, clocks and `on_event:` by theirs, since spin-off ships no signatures y
 
 ## Tested with
 
-CRuby 3.3, 3.4 and 4.0. Native CI runs on macOS 15 arm64 and Ubuntu 24.04 amd64
-with the [pinned Spinel revision](.github/workflows/ci.yml), spin-off 0.14.0 and Spin Road 0.7.0.
-The queue also runs on PostgreSQL 16 there (`bin/check_postgres`).
+CRuby 3.4, 4.0 and 4.1. Native CI runs on macOS 15 arm64 and Ubuntu 24.04 amd64
+with the [pinned Spinel revision](.github/workflows/ci.yml), spin-off 0.9.0 and Spin Road 0.7.0.
+The queue also runs on PostgreSQL 16 there, with spin-off 0.12.0 (`bin/check_postgres`).
 
 ```sh
 SPINEL_ROOT=… SPINOFF_SRC=… ROAD_SRC=… bin/verify

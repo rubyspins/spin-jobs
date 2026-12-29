@@ -1,15 +1,31 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 (2026-12-30)
 
-- `UPDATE ... RETURNING` claims on SQLite, one read before the guarded `record_failure` update, and
-  `Queue#claim_batch(limit, lease_ms)` / `Queue#finish_many(jobs)` for bounded batch
-  claiming and completion.
-- Adaptive polling on SQLite (`min_poll_ms:` backing off up to `poll_ms:`) and
-  transactional PostgreSQL `LISTEN`/`NOTIFY` (`spin_jobs_ready`) with `poll_ms` fallback.
-- Optional `SpinJobs::Pool` (`require "spin_jobs/pool"`) for bounded multi-worker
-  concurrency with a separate database connection per worker and graceful SIGTERM shutdown.
-- Minimum `spin-off` dependency raised to `>= 0.12.0`.
+- On PostgreSQL a new job wakes an idle worker at once (`LISTEN`/`NOTIFY`), instead of at its next check up to `poll_ms`
+  later. `SpinJobs::Queue.new(db, notify: false)` turns it off.
+- On SQLite a worker looks again 10 ms after a job, then 20, 40 and so on up to `poll_ms`, instead of always waiting
+  `poll_ms`.
+
+## 0.4.0 (2026-12-29)
+
+- Needs Ruby 3.4 or later. Ruby 3.2 has reached the end of its life, and 3.3 does in March 2027.
+- `SpinJobs.install` is safe when several processes boot at once on a new PostgreSQL database. One of them could fail
+  with a unique violation.
+
+## 0.3.4 (2026-12-29)
+
+- String literals are frozen in every file on CRuby too, as they always are on Spinel.
+- Ctrl-C stops a worker like SIGTERM: it finishes the job it is on. A second Ctrl-C quits at once.
+- Checked on rubyspins/spinel `d0ddee02ac`, the revision Road 0.17.1 pins.
+
+## 0.3.3 (2026-12-28)
+
+- The code is formatted with [spin-lint](https://github.com/rubyspins/spin-lint). The gem's behavior does not change.
+
+## 0.3.2 (2026-12-27)
+
+- `require "spin_jobs/road_cli"` works in apps built with `spin build`.
 
 ## 0.3.1 (2026-12-25)
 

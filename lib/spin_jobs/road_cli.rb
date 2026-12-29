@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 # Optional: SpinJobs commands on a Road::CLI (road/cli, Road 0.4.3 or later). Nothing in
 # spin_jobs.rb needs Road; require this file only in a binary that has a Road::CLI.
 #
@@ -6,7 +8,7 @@
 #   (a fourth argument replaces the clock, for tests)
 #
 # Adds:
-#   jobs work           work until SIGTERM (the worker process)
+#   jobs work           work until SIGTERM or Ctrl-C (the worker process)
 #   jobs once           claim and run at most one job, print the outcome
 #   jobs counts         jobs per state
 #   jobs list STATE     up to 50 jobs in STATE, payloads redacted
@@ -16,20 +18,20 @@
 module SpinJobs
   module RoadCLI
     def self.register(cli, connector, registry, clock = SystemClock.new, lease_ms: 60_000, poll_ms: 1000, on_event: nil)
-      cli.command("jobs work", "Run queued jobs until SIGTERM") do |args|
+      cli.command("jobs work", "Run queued jobs until SIGTERM or Ctrl-C") do |_args|
         db = connector.connect
-        Worker.new(Queue.new(db, clock), registry, lease_ms: lease_ms, poll_ms: poll_ms, on_event: on_event).run
+        Worker.new(Queue.new(db, clock), registry, lease_ms:, poll_ms:, on_event:).run
         db.close
         0
       end
-      cli.command("jobs once", "Run at most one due job") do |args|
+      cli.command("jobs once", "Run at most one due job") do |_args|
         db = connector.connect
-        outcome = Worker.new(Queue.new(db, clock), registry, lease_ms: lease_ms, on_event: on_event).work_once
+        outcome = Worker.new(Queue.new(db, clock), registry, lease_ms:, on_event:).work_once
         db.close
         puts outcome
         outcome == :failed ? 1 : 0
       end
-      cli.command("jobs counts", "Jobs per state") do |args|
+      cli.command("jobs counts", "Jobs per state") do |_args|
         db = connector.connect
         Queue.new(db, clock).counts.each { |state, n| puts "#{state} #{n}" }
         db.close
@@ -37,7 +39,7 @@ module SpinJobs
       end
       cli.command("jobs list", "Jobs in a state (pending, running, done, failed)") do |args|
         if args.length != 1 || ![PENDING, RUNNING, DONE, FAILED].include?(args[0])
-          $stderr.puts "usage: jobs list pending|running|done|failed"
+          warn "usage: jobs list pending|running|done|failed"
           2
         else
           db = connector.connect
@@ -66,7 +68,7 @@ module SpinJobs
       end
       cli.command("jobs dismiss", "Settle a failed job by hand, with a note") do |args|
         if args.length < 2 || !args[0].match?(/\A\d+\z/)
-          $stderr.puts "usage: jobs dismiss ID NOTE"
+          warn "usage: jobs dismiss ID NOTE"
           2
         else
           id = args[0].to_i
@@ -82,7 +84,7 @@ module SpinJobs
 
     def self.with_id(args)
       unless args.length == 1 && args[0].match?(/\A\d+\z/)
-        $stderr.puts "usage: jobs show|retry ID"
+        warn "usage: jobs show|retry ID"
         return 2
       end
       yield args[0].to_i

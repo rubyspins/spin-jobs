@@ -6,6 +6,7 @@
 #
 # It drops and creates its own tables there. SPINOFF_LIB: spin-off v0.12.0 or later.
 set -eu
+export RUBYOPT="--enable-frozen-string-literal ${RUBYOPT:-}" # as Spinel does
 cd "$(dirname "$0")/.."
 : "${SPIN_JOBS_PG_URL:?set SPIN_JOBS_PG_URL to an empty PostgreSQL database}"
 : "${SPINEL_ROOT:?set SPINEL_ROOT to a built Spinel checkout}"

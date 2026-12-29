@@ -11,7 +11,7 @@ $failures = 0
 def check(label, actual, expected)
   ok = actual == expected
   $failures += 1 unless ok
-  puts "#{ok ? "ok  " : "FAIL"} #{label}: #{actual}#{ok ? "" : " (expected #{expected})"}"
+  puts "#{ok ? "ok  " : "FAIL"} #{label}: #{actual}#{" (expected #{expected})" unless ok}"
 end
 
 DIR = ARGV.length > 0 ? ARGV[0] : "build/check"
@@ -24,9 +24,7 @@ def fresh(name)
   path
 end
 
-def connect(path)
-  Spinoff.sqlite(path, journal_mode: "wal", synchronous: "normal", foreign_keys: true, busy_timeout: 2000)
-end
+def connect(path) = Spinoff.sqlite(path, journal_mode: "wal", synchronous: "normal", foreign_keys: true, busy_timeout: 2000)
 
 def setup(path)
   db = connect(path)
@@ -45,9 +43,7 @@ class LogHandler
     @worker = worker
   end
 
-  def perform(job)
-    @db.write("INSERT INTO work_log (job_id, worker) VALUES (?, ?)", [job.id, @worker])
-  end
+  def perform(job) = @db.write("INSERT INTO work_log (job_id, worker) VALUES (?, ?)", [job.id, @worker])
 end
 
 # Fails until told to succeed.
@@ -55,17 +51,17 @@ class FlakyHandler
   def initialize = @succeed = false
   def succeed! = @succeed = true
 
-  def perform(job)
+  def perform(_job)
     raise ArgumentError, "provider said 503" unless @succeed
   end
 end
 
 class RejectHandler
-  def perform(job) = raise(SpinJobs::Permanent, "address does not exist")
+  def perform(_job) = raise(SpinJobs::Permanent, "address does not exist")
 end
 
 class LeakyHandler
-  def perform(job) = raise(ArgumentError, "failed for ada@example.test")
+  def perform(_job) = raise(ArgumentError, "failed for ada@example.test")
 end
 
 # Tells the parent it started, then waits for the parent's go-ahead.
@@ -75,7 +71,7 @@ class SlowHandler
     @go = go
   end
 
-  def perform(job)
+  def perform(_job)
     @started.write("s")
     @started.flush
     @go.read(1)
@@ -115,7 +111,7 @@ def schema_and_enqueue
 
   info = q.info(id)
   check "inspect redacts the payload", info.to_s,
-        "#1 booking-1-confirm confirm pending attempts=0/5 run_at=#{START} error=- payload=[redacted 40 bytes]"
+    "#1 booking-1-confirm confirm pending attempts=0/5 run_at=#{START} error=- payload=[redacted 40 bytes]"
   check "inspect can reveal it", q.info(id, reveal: true).payload.include?("ada@example.test"), true
   db.close
 end
@@ -149,7 +145,7 @@ def dormant_and_retries
   check "bounded backoff (ms)", delays[0, 3].join(","), "1000,2000,3000"
   info = q.list("failed").first
   check "failed job", "attempts=#{info.attempts}/#{info.max_attempts} error=#{info.last_error}",
-        "attempts=4/4 error=ArgumentError"
+    "attempts=4/4 error=ArgumentError"
   check "its message, revealed", q.info(info.id, reveal: true).last_error, "ArgumentError: provider said 503"
   check "nothing more to do", worker.work_once, :idle
 
@@ -267,7 +263,7 @@ def competing_workers
   db.close
   go_r, go_w = IO.pipe
   done_r, done_w = IO.pipe
-  pids = ["a", "b"].map do |name|
+  pids = %w[a b].map do |name|
     fork { compete(path, name, go_r, done_w) }
   end
   go_r.close
@@ -333,6 +329,43 @@ def run_slow(path, started, go)
   exit!(result == :done ? 0 : 1)
 end
 
+def run_until_stopped(path, started, go)
+  registry = SpinJobs::Registry.new.register("slow", SlowHandler.new(started, go))
+  SpinJobs::Worker.new(SpinJobs::Queue.new(connect(path), SpinJobs::ManualClock.new(START)), registry).run
+  exit!(0)
+end
+
+# Ctrl-C while a handler runs: once, the job finishes; twice, the worker quits and the job keeps its lease.
+def ctrl_c(times)
+  path = fresh("ctrl-c-#{times}")
+  db = setup(path)
+  SpinJobs::Queue.new(db, SpinJobs::ManualClock.new(START)).enqueue("c1", "slow", "{}")
+  db.close
+  started_r, started_w = IO.pipe
+  go_r, go_w = IO.pipe
+  pid = fork { run_until_stopped(path, started_w, go_r) }
+  started_w.close
+  go_r.close
+  started_r.read(1)
+  times.times do
+    Process.kill("INT", pid)
+    sleep 0.2
+  end
+  go_w.write("g") if times == 1
+  go_w.close
+  Process.wait(pid)
+  started_r.close
+  db = connect(path)
+  counts = SpinJobs::Queue.new(db, SpinJobs::ManualClock.new(START)).counts
+  db.close
+  "exit=#{$?.exitstatus} done=#{counts["done"]} running=#{counts["running"]}"
+end
+
+def ctrl_c_stops_like_term
+  check "Ctrl-C lets the running job finish", ctrl_c(1), "exit=0 done=1 running=0"
+  check "a second Ctrl-C quits at once", ctrl_c(2), "exit=130 done=0 running=1"
+end
+
 def restart_and_prune
   path = fresh("restart")
   db = setup(path)
@@ -358,6 +391,7 @@ class ThrottledHandler
 
   def perform(job)
     raise SpinJobs::RetryLater.new("throttled", @wait_ms) if job.attempt == 1
+
     raise SpinJobs::Permanent, "may have been sent; reconcile"
   end
 end
@@ -379,7 +413,7 @@ def retry_later_and_dismiss
   short.work_once
   check "a shorter wait keeps the backoff", q.info(q.list("pending")[0].id).run_at - clock.now_ms, 1000
   check "dismiss a failed job", [q.dismiss(id, "checked: delivered"), q.info(id).state, q.info(id).last_error].join(","),
-        "true,done,dismissed"
+    "true,done,dismissed"
   check "its note, revealed", q.info(id, reveal: true).last_error, "checked: delivered"
   check "dismiss only a failed job", q.dismiss(id, "again"), false
   db.close
@@ -431,7 +465,7 @@ class CountHandler
 
   def initialize = @runs = 0
 
-  def perform(job)
+  def perform(_job)
     @runs += 1
     @worker.stop unless @worker.nil?
   end
@@ -474,7 +508,7 @@ def busy_database
     "raised"
   end
   check "a busy finish is retried, the handler runs once", "#{outcome} finishes=#{q.finishes} runs=#{handler.runs}",
-        "done finishes=2 runs=1"
+    "done finishes=2 runs=1"
 
   SpinJobs::Queue.new(db, clock).enqueue("b3", "count", "{}")
   q = LockedFinish.new(db, clock, holder, nil)
@@ -482,7 +516,7 @@ def busy_database
   holder.run("COMMIT")
   state = SpinJobs::Queue.new(db, clock).info(db.single_value("SELECT id FROM spin_jobs WHERE key = 'b3'", []).to_i).state
   check "a finish busy past settle_ms is left to the lease", "#{outcome} #{state} runs=#{handler.runs}",
-        "unrecorded running runs=2"
+    "unrecorded running runs=2"
   db.close
   holder.close
 end
@@ -511,7 +545,7 @@ def newer_schema
     e.message
   end
   check "refuses a newer schema", message,
-        "spin_jobs schema #{SpinJobs::SCHEMA_VERSION + 1} is newer than this SpinJobs (#{SpinJobs::SCHEMA_VERSION})"
+    "spin_jobs schema #{SpinJobs::SCHEMA_VERSION + 1} is newer than this SpinJobs (#{SpinJobs::SCHEMA_VERSION})"
   db.close
 end
 
@@ -526,9 +560,9 @@ class CorrelationHandler
 
   def perform(job)
     @seen << "#{job.key}|#{job.payload}|#{job.correlation_id || "-"}|#{job.attempt_id}"
-    if @fail_first && job.key == "order-1" && job.attempt == 1
-      raise ArgumentError, "transient for secret@example.test"
-    end
+    return unless @fail_first && job.key == "order-1" && job.attempt == 1
+
+    raise ArgumentError, "transient for secret@example.test"
   end
 end
 
@@ -540,11 +574,9 @@ def correlation_and_attempts
   # Validation rejects malformed correlation IDs without writing rows.
   bad_rejected = 0
   ["", "has space", "line\nbreak", "a\rb", "x" * 129, "bad/slash", "a,b"].each do |bad|
-    begin
-      q.enqueue("bad-#{bad_rejected}", "corr", "{}", correlation_id: bad)
-    rescue ArgumentError
-      bad_rejected += 1
-    end
+    q.enqueue("bad-#{bad_rejected}", "corr", "{}", correlation_id: bad)
+  rescue ArgumentError
+    bad_rejected += 1
   end
   check "malformed correlation_ids rejected", "#{bad_rejected}/7 jobs=#{db[:spin_jobs].count}", "7/7 jobs=0"
 
@@ -553,18 +585,18 @@ def correlation_and_attempts
   id2 = q.enqueue("order-2", "corr", "raw-payload-2")
   check "dedup key independent of correlation_id", "id1=#{id1} dup=#{dup.inspect} id2=#{id2}", "id1=1 dup=nil id2=2"
   check "info shows correlation_id and redacts payload", q.info(id1).to_s,
-        "#1 order-1 corr pending attempts=0/3 run_at=#{START} error=- payload=[redacted 13 bytes] correlation_id=req-0001"
+    "#1 order-1 corr pending attempts=0/3 run_at=#{START} error=- payload=[redacted 13 bytes] correlation_id=req-0001"
   check "info omits correlation_id when nil", q.info(id2).to_s,
-        "#2 order-2 corr pending attempts=0/5 run_at=#{START} error=- payload=[redacted 13 bytes]"
+    "#2 order-2 corr pending attempts=0/5 run_at=#{START} error=- payload=[redacted 13 bytes]"
 
   handler = CorrelationHandler.new
   handler.fail_first = true
   events = []
-  on_event = ->(ev, job, detail) {
+  on_event = lambda { |ev, job, detail|
     events << "#{ev}:#{job.key}:#{job.correlation_id || "-"}:#{job.attempt_id}:#{detail}"
   }
   registry = SpinJobs::Registry.new.register("corr", handler)
-  worker = SpinJobs::Worker.new(q, registry, on_event: on_event)
+  worker = SpinJobs::Worker.new(q, registry, on_event:)
 
   o1 = worker.work_once # order-1 attempt 1 fails -> retry
   o2 = worker.work_once # order-2 attempt 1 succeeds (no correlation_id leakage!)
@@ -572,11 +604,11 @@ def correlation_and_attempts
   o3 = worker.work_once # order-1 attempt 2 succeeds with same correlation_id and new attempt_id
   check "retry and sequential outcomes", "#{o1},#{o2},#{o3}", "retry,done,done"
   check "handler saw distinct attempt_ids and preserved correlation_id", handler.seen.join(";"),
-        "order-1|raw-payload-1|req-0001|1:1;order-2|raw-payload-2|-|2:1;order-1|raw-payload-1|req-0001|1:2"
+    "order-1|raw-payload-1|req-0001|1:1;order-2|raw-payload-2|-|2:1;order-1|raw-payload-1|req-0001|1:2"
   check "worker events correlate and hide raw message", events.join(";"),
-        "start:order-1:req-0001:1:1:;retry:order-1:req-0001:1:1:ArgumentError;" \
-        "start:order-2:-:2:1:;done:order-2:-:2:1:;" \
-        "start:order-1:req-0001:1:2:;done:order-1:req-0001:1:2:"
+    "start:order-1:req-0001:1:1:;retry:order-1:req-0001:1:1:ArgumentError;" \
+    "start:order-2:-:2:1:;done:order-2:-:2:1:;" \
+    "start:order-1:req-0001:1:2:;done:order-1:req-0001:1:2:"
 
   # A raising on_event callback never breaks job completion.
   q.enqueue("order-3", "corr", "p3", correlation_id: "req-0003")
@@ -629,7 +661,7 @@ def v1_migration_legacy_jobs_and_rollback
   worker.work_once
   worker.work_once
   check "legacy and v2 jobs run together", handler.seen.join(";"),
-        "legacy-1|legacy-raw-bytes|-|1:1;new-2|new-raw-bytes|req-v2-2|2:1"
+    "legacy-1|legacy-raw-bytes|-|1:1;new-2|new-raw-bytes|req-v2-2|2:1"
 
   # Documented rollback to v1 preserves rows and payloads; re-running install upgrades again.
   db.transaction(immediate: true) do
@@ -649,7 +681,7 @@ class CorrLogHandler
 
   def perform(job)
     @db.write("INSERT INTO corr_log (job_key, corr, attempt_id) VALUES (?, ?, ?)",
-              [job.key, job.correlation_id || "-", job.attempt_id])
+      [job.key, job.correlation_id || "-", job.attempt_id])
   end
 end
 
@@ -683,7 +715,7 @@ def concurrent_workers_correlation
   rows = []
   db.each_values("SELECT job_key, corr, attempt_id FROM corr_log ORDER BY job_key", []) { |r| rows << "#{r[0]}=#{r[1]}" }
   check "concurrent workers preserve correlation without leakage", rows.join(","),
-        "cw-0=req-worker-0,cw-1=-,cw-2=req-worker-2,cw-3=-,cw-4=req-worker-4,cw-5=-"
+    "cw-0=req-worker-0,cw-1=-,cw-2=req-worker-2,cw-3=-,cw-4=req-worker-4,cw-5=-"
   db.close
 end
 
@@ -707,11 +739,12 @@ def enqueue_many_jobs
   check "an existing key keeps its job", q.info(1, reveal: true).payload, "old"
   last = q.list("pending", 100, reveal: true)[69]
   check "every job gets the options", last.to_s,
-        "#70 push-1-69 push pending attempts=0/4 run_at=#{START + 10} error=- payload=message:1:69 correlation_id=req-1"
+    "#70 push-1-69 push pending attempts=0/4 run_at=#{START + 10} error=- payload=message:1:69 correlation_id=req-1"
   ids_in_order = true
   prev = 0
   q.list("pending", 100).each do |info|
     next if info.key == "push-1-5"
+
     ids_in_order = false if info.id <= prev
     prev = info.id
   end
@@ -720,7 +753,7 @@ def enqueue_many_jobs
 
   begin
     db.transaction do
-      q.enqueue_many("push", ["push-2-0", "push-2-1"], ["a", "b"])
+      q.enqueue_many("push", ["push-2-0", "push-2-1"], %w[a b])
       raise Rollback, "message not saved"
     end
   rescue Rollback
@@ -762,13 +795,14 @@ def claim_order_and_plan
   loop do
     job = q.claim(60_000)
     break if job.nil?
+
     order << job.key
   end
   check "expired leases and pending jobs by run_at, then id", order.join(","),
-        "stale-early,pending-tie,pending-mid,pending-late"
+    "stale-early,pending-tie,pending-mid,pending-late"
   check "an expired lease with no attempts left fails instead", q.info(spent).to_s,
-        "##{spent} stale-spent h failed attempts=1/1 run_at=#{START - 400} " \
-        "error=lease expired after the last attempt payload=[redacted 0 bytes]"
+    "##{spent} stale-spent h failed attempts=1/1 run_at=#{START - 400} " \
+    "error=lease expired after the last attempt payload=[redacted 0 bytes]"
 
   check "next due job: two index seeks, no sort", query_plan(db, SpinJobs::Queue::NEXT_DUE), "seeks=2 sorts=0"
   # The single query claim used before: the same check sees its sort.
@@ -793,6 +827,7 @@ dormant_and_retries
 stale_tokens
 process_exit
 killed_mid_handler
+ctrl_c_stops_like_term
 competing_workers
 slow_handler
 restart_and_prune
@@ -817,30 +852,36 @@ def worker_drain
   db.close
 end
 
-def batch_claim_and_finish
-  db = setup(fresh("batch"))
-  clock = SpinJobs::ManualClock.new(START)
-  q = SpinJobs::Queue.new(db, clock)
-  5.times { |i| q.enqueue("b-#{i}", "h", i.to_s, run_at_ms: START + (i < 4 ? 0 : 5000)) }
-  batch = q.claim_batch(3, 1000)
-  check "claim_batch respects limit and order", batch.map { |j| j.key }.join(","), "b-0,b-1,b-2"
-  # Expire lease on b-0..b-2 and reclaim b-0 with another claim so b-0's old token becomes stale
-  clock.advance(1001)
-  reclaimed = q.claim(1000)
-  check "reclaimed expired job from batch", reclaimed.key, "b-0"
-  # Mark b-0 (stale), b-1 (still running with original token), b-2 (still running) via finish_many
-  res = q.finish_many(batch)
-  check "finish_many rejects stale token and finishes valid ones", res.map { |v| v ? "t" : "f" }.join(","), "f,t,t"
-  check "reclaimed job finishes with new token", q.finish(reclaimed), true
-  rest = q.claim_batch(5, 1000)
-  check "claim_batch stops at due jobs only", rest.map { |j| j.key }.join(","), "b-3"
-  check "finish_many remaining", q.finish_many(rest).map { |v| v ? "t" : "f" }.join(","), "t"
+# Enqueues a job due a little later, then stops the worker when that one runs.
+class FollowUpHandler
+  def initialize(queue) = @queue = queue
+
+  attr_writer :worker
+
+  def perform(job)
+    return @worker.stop if job.payload == "second"
+
+    @queue.enqueue("follow-2", "follow", "second", run_at_ms: @queue.clock.now_ms + 30)
+  end
+end
+
+def worker_looks_again_soon
+  db = setup(fresh("soon"))
+  q = SpinJobs::Queue.new(db)
+  handler = FollowUpHandler.new(q)
+  w = SpinJobs::Worker.new(q, SpinJobs::Registry.new.register("follow", handler), poll_ms: 5000)
+  handler.worker = w
+  q.enqueue("follow-1", "follow", "first")
+  start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  w.run(trap_term: false)
+  took = Process.clock_gettime(Process::CLOCK_MONOTONIC) - start
+  check "after a job, run looks again soon", "#{q.counts["done"]} done #{took < 2 ? "soon" : "late"}", "2 done soon"
   db.close
 end
 
 claim_order_and_plan
-batch_claim_and_finish
 enqueue_many_jobs
 worker_drain
+worker_looks_again_soon
 puts $failures.zero? ? "all checks pass" : "#{$failures} checks failed"
 exit($failures.zero? ? 0 : 1)
