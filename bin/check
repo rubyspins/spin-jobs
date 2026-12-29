@@ -1,6 +1,6 @@
 #!/bin/sh
-# Runs check.rb on CRuby, compiles the same file with Spinel twice and diffs each binary's
-# output against CRuby's. Each run must also pass its own assertions.
+# Runs check.rb and check_recurring.rb on CRuby, compiles each with Spinel twice and diffs each
+# binary's output against CRuby's. Each run must also pass its own assertions.
 #
 #   native: no signatures at all (--no-inline-rbs), Spinel's own inference.
 #   rbs:    seeded with sig/ (--rbs sig), refused at compile time if the code contradicts
@@ -47,7 +47,7 @@ RBS_CC="--cc=${CC:-cc} -DSP_RBS_CHECK"
 run_check() { # source: runs it on CRuby and as both builds, and compares their outputs
   file=$1
   stem=${file%.rb}
-  ruby -I "$SPINOFF_LIB" "$file" "build/$stem-data-ruby" > "build/$stem-ruby.txt" 2>&1 || status=1
+  ruby -I lib -I "$SPINOFF_LIB" "$file" "build/$stem-data-ruby" > "build/$stem-ruby.txt" 2>&1 || status=1
   echo "$stem ruby:   $(tail -n 1 "build/$stem-ruby.txt")"
   for kind in native rbs; do
     if [ "$kind" = native ]; then
@@ -67,6 +67,7 @@ run_check() { # source: runs it on CRuby and as both builds, and compares their 
 }
 
 run_check check.rb
+run_check check_recurring.rb
 
 if [ -n "${ROAD_LIB:-}" ]; then
   mkdir -p build/shop-ruby
