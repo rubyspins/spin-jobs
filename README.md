@@ -40,6 +40,9 @@ attempt, which runs again after a backoff (1 s, 2 s, 4 s … up to 5 min), up to
 [`examples/plain.rb`](examples/plain.rb) is a complete script.
 [`examples/shop.rb`](examples/shop.rb) is a booking app and its worker in one binary,
 with operator commands on [Spin Road](https://github.com/rubyspins/spin-road)'s CLI.
+[`examples/recurring.rb`](examples/recurring.rb) enqueues a job every so many milliseconds:
+copy it into your app and call `tick` from any number of processes. Each slot is enqueued
+at most once, and downtime is made up with one job. It is tested on SQLite.
 
 ## Guarantees
 
