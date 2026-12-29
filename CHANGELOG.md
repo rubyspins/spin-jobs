@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Needs Ruby 3.4 or later. Ruby 3.2 has reached the end of its life, and 3.3 does in March 2027.
+- `SpinJobs.install` is safe when several processes boot at once on a new PostgreSQL database. One of them could fail
+  with a unique violation.
 
 ## 0.3.4 (2026-12-29)
 
