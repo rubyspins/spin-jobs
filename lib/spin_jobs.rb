@@ -503,10 +503,13 @@ module SpinJobs
       ran
     end
 
-    # Works until stop (or SIGTERM, if trap_term), sleeping poll_ms when nothing is due.
-    # A job already running when asked to stop finishes first.
+    # Works until stop (or SIGTERM or Ctrl-C, if trap_term), sleeping poll_ms when nothing is due.
+    # A job already running when asked to stop finishes first. A second Ctrl-C quits at once.
     def run(trap_term: true)
-      Signal.trap("TERM") { @stopping = true } if trap_term
+      if trap_term
+        Signal.trap("TERM") { @stopping = true }
+        Signal.trap("INT") { @stopping ? exit!(130) : @stopping = true }
+      end
       until @stopping
         result = work_once
         next unless result == :idle || result == :busy

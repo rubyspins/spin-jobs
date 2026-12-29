@@ -329,6 +329,43 @@ def run_slow(path, started, go)
   exit!(result == :done ? 0 : 1)
 end
 
+def run_until_stopped(path, started, go)
+  registry = SpinJobs::Registry.new.register("slow", SlowHandler.new(started, go))
+  SpinJobs::Worker.new(SpinJobs::Queue.new(connect(path), SpinJobs::ManualClock.new(START)), registry).run
+  exit!(0)
+end
+
+# Ctrl-C while a handler runs: once, the job finishes; twice, the worker quits and the job keeps its lease.
+def ctrl_c(times)
+  path = fresh("ctrl-c-#{times}")
+  db = setup(path)
+  SpinJobs::Queue.new(db, SpinJobs::ManualClock.new(START)).enqueue("c1", "slow", "{}")
+  db.close
+  started_r, started_w = IO.pipe
+  go_r, go_w = IO.pipe
+  pid = fork { run_until_stopped(path, started_w, go_r) }
+  started_w.close
+  go_r.close
+  started_r.read(1)
+  times.times do
+    Process.kill("INT", pid)
+    sleep 0.2
+  end
+  go_w.write("g") if times == 1
+  go_w.close
+  Process.wait(pid)
+  started_r.close
+  db = connect(path)
+  counts = SpinJobs::Queue.new(db, SpinJobs::ManualClock.new(START)).counts
+  db.close
+  "exit=#{$?.exitstatus} done=#{counts["done"]} running=#{counts["running"]}"
+end
+
+def ctrl_c_stops_like_term
+  check "Ctrl-C lets the running job finish", ctrl_c(1), "exit=0 done=1 running=0"
+  check "a second Ctrl-C quits at once", ctrl_c(2), "exit=130 done=0 running=1"
+end
+
 def restart_and_prune
   path = fresh("restart")
   db = setup(path)
@@ -790,6 +827,7 @@ dormant_and_retries
 stale_tokens
 process_exit
 killed_mid_handler
+ctrl_c_stops_like_term
 competing_workers
 slow_handler
 restart_and_prune

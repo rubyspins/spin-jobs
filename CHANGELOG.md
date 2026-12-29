@@ -3,6 +3,7 @@
 ## Unreleased
 
 - String literals are frozen in every file on CRuby too, as they always are on Spinel.
+- Ctrl-C stops a worker like SIGTERM: it finishes the job it is on. A second Ctrl-C quits at once.
 
 ## 0.3.3 (2026-12-28)
 
