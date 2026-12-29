@@ -22,7 +22,7 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-latest
-    environment: release # waits for an owner to approve the run
+    environment: release # only main and v* tags may publish
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
       TITLE: "" # release title prefix; empty means the gem name
