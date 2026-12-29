@@ -25,6 +25,11 @@ SpinJobs::Worker.new(SpinJobs::Queue.new(worker_db), registry).run   # until SIG
 
 `db` is a `Spinoff.sqlite` connection, or a `Spinoff.postgres` one with spin-off 0.12.0 or later.
 
+On PostgreSQL a new job wakes an idle worker at once, through `LISTEN`/`NOTIFY`. Pass `notify: false` to
+`SpinJobs::Queue.new` to poll instead, for example behind a pooler that doesn't keep a session. On SQLite an idle worker
+looks again after 10 ms, then ever later up to `poll_ms` (default 1000). Delayed jobs and retries are always found by
+polling.
+
 Inside a periodic supervisor pass (such as `Road::Server#every`), `worker.drain(10)` runs
 up to that many due jobs, stops on `:idle` or `:busy`, and returns how many ran.
 

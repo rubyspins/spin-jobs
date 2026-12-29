@@ -163,6 +163,59 @@ check("the late finish is refused", "#{jobs.finish(dead)} #{jobs.finish(again)}"
 
 jobs.enqueue_many("log", Array.new(12) { |i| "drain-#{i}" }, Array.new(12, "x"))
 check("drain stops at its limit, then when idle", "#{worker.drain(10)} #{worker.drain(10)}", "10 2")
+
+# How long the block takes, in milliseconds.
+def time_ms
+  start = Process.clock_gettime(Process::CLOCK_MONOTONIC, :millisecond)
+  yield
+  Process.clock_gettime(Process::CLOCK_MONOTONIC, :millisecond) - start
+end
+
+def idle_worker
+  fork do
+    worker_db = Spinoff.postgres(URL)
+    registry = SpinJobs::Registry.new.register("log", LogHandler.new(worker_db, "woken"))
+    SpinJobs::Worker.new(SpinJobs::Queue.new(worker_db, SpinJobs::ManualClock.new(START + 10_000)), registry, poll_ms: 5000).run
+    worker_db.close
+    exit!(0)
+  end
+end
+
+def stop_worker(pid)
+  Process.kill("TERM", pid)
+  Process.wait(pid)
+end
+
+def at_once(took) = took < 500 ? "at once" : "late"
+
+# An idle worker is woken by a new job. Without that it would look again after a second or more.
+def woken_after(db, jobs, key)
+  before = jobs.counts["done"]
+  pid = idle_worker
+  sleep 1.5
+  took = time_ms do
+    db.transaction { yield key }
+    sleep 0.01 until jobs.counts["done"] > before || Process.clock_gettime(Process::CLOCK_MONOTONIC) > DEADLINE
+  end
+  "#{at_once(took)}, stops #{at_once(time_ms { stop_worker(pid) })}"
+end
+
+DEADLINE = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 30
+never = -> { false }
+check("a new job wakes a worker", woken_after(db, jobs, "wake-1") { |key| jobs.enqueue(key, "log", "x") }, "at once, stops at once")
+check("so does a batch", woken_after(db, jobs, "wake-2") { |key| jobs.enqueue_many("log", [key], ["x"]) }, "at once, stops at once")
+
+took = time_ms { check("nothing new", jobs.wait_for_work(200, never), false) }
+check("waits its time", took >= 200 && took < 1000, true)
+took = time_ms { check("told to stop", jobs.wait_for_work(5000, -> { true }), false) }
+check("without waiting", took < 1000, true)
+quiet = SpinJobs::Queue.new(db, clock, notify: false)
+check("notify: false", "#{quiet.notify?} #{jobs.notify?}", "false true")
+quiet.enqueue("unannounced", "log", "x")
+took = time_ms { check("a job from before it listened", jobs.wait_for_work(5000, never), true) }
+check("is found soon", took < 1000, true)
+check("and runs", worker.work_once, :done)
+
 db.run("DROP TABLE spin_jobs, spin_jobs_schema, bookings, work_log")
 db.close
 puts $failures.zero? ? "all checks passed" : "#{$failures} checks failed"

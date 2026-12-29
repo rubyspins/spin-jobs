@@ -852,8 +852,36 @@ def worker_drain
   db.close
 end
 
+# Enqueues a job due a little later, then stops the worker when that one runs.
+class FollowUpHandler
+  def initialize(queue) = @queue = queue
+
+  attr_writer :worker
+
+  def perform(job)
+    return @worker.stop if job.payload == "second"
+
+    @queue.enqueue("follow-2", "follow", "second", run_at_ms: @queue.clock.now_ms + 30)
+  end
+end
+
+def worker_looks_again_soon
+  db = setup(fresh("soon"))
+  q = SpinJobs::Queue.new(db)
+  handler = FollowUpHandler.new(q)
+  w = SpinJobs::Worker.new(q, SpinJobs::Registry.new.register("follow", handler), poll_ms: 5000)
+  handler.worker = w
+  q.enqueue("follow-1", "follow", "first")
+  start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  w.run(trap_term: false)
+  took = Process.clock_gettime(Process::CLOCK_MONOTONIC) - start
+  check "after a job, run looks again soon", "#{q.counts["done"]} done #{took < 2 ? "soon" : "late"}", "2 done soon"
+  db.close
+end
+
 claim_order_and_plan
 enqueue_many_jobs
 worker_drain
+worker_looks_again_soon
 puts $failures.zero? ? "all checks pass" : "#{$failures} checks failed"
 exit($failures.zero? ? 0 : 1)

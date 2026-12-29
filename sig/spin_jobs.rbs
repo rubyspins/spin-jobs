@@ -17,6 +17,7 @@ module SpinJobs
   RUNNING: String
   DONE: String
   FAILED: String
+  NOTIFY_CHANNEL: String
 
   # What SpinJobs needs from a database connection.
   interface _Database
@@ -26,6 +27,8 @@ module SpinJobs
     def write: (String sql, Array[untyped] binds) -> Integer
     def each_values: (String sql, Array[untyped] binds) { (Array[untyped] values) -> void } -> nil
     def last_insert_id: () -> Integer
+    def notify: (String channel) -> nil
+    def listen: (String channel, timeout: Float, loop: ^() -> Symbol) { () -> void } -> String?
   end
 
   # A clock in whole milliseconds; SystemClock and ManualClock are two.
@@ -120,11 +123,17 @@ module SpinJobs
     INSERT_ROW: String
     INSERT_TAIL: String
     INSERT_ONE: String
+    INSERT_AND_NOTIFY: String
     INSERT_BATCH: String
 
     attr_reader clock: _Clock
 
-    def initialize: (_Database db, ?_Clock clock, ?Backoff backoff) -> void
+    def initialize: (_Database db, ?_Clock clock, ?Backoff backoff, ?notify: bool) -> void
+
+    def notify?: () -> bool
+
+    # Waits for a job to be announced (PostgreSQL only). True when there may be work.
+    def wait_for_work: (Integer timeout_ms, ^() -> bool stopping) -> bool
 
     # The new job's id, or nil for a duplicate key. Raises ArgumentError for max_attempts
     # below 1 or an invalid correlation_id.

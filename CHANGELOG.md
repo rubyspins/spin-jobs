@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1 (2026-12-30)
+
+- On PostgreSQL a new job wakes an idle worker at once (`LISTEN`/`NOTIFY`), instead of at its next check up to `poll_ms`
+  later. `SpinJobs::Queue.new(db, notify: false)` turns it off.
+- On SQLite a worker looks again 10 ms after a job, then 20, 40 and so on up to `poll_ms`, instead of always waiting
+  `poll_ms`.
+
 ## 0.4.0 (2026-12-29)
 
 - Needs Ruby 3.4 or later. Ruby 3.2 has reached the end of its life, and 3.3 does in March 2027.
