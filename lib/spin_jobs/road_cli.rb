@@ -8,7 +8,7 @@
 #   (a fourth argument replaces the clock, for tests)
 #
 # Adds:
-#   jobs work           work until SIGTERM (the worker process)
+#   jobs work           work until SIGTERM or Ctrl-C (the worker process)
 #   jobs once           claim and run at most one job, print the outcome
 #   jobs counts         jobs per state
 #   jobs list STATE     up to 50 jobs in STATE, payloads redacted
@@ -18,7 +18,7 @@
 module SpinJobs
   module RoadCLI
     def self.register(cli, connector, registry, clock = SystemClock.new, lease_ms: 60_000, poll_ms: 1000, on_event: nil)
-      cli.command("jobs work", "Run queued jobs until SIGTERM") do |_args|
+      cli.command("jobs work", "Run queued jobs until SIGTERM or Ctrl-C") do |_args|
         db = connector.connect
         Worker.new(Queue.new(db, clock), registry, lease_ms:, poll_ms:, on_event:).run
         db.close

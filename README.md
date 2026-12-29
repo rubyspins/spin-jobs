@@ -20,7 +20,7 @@ end                                      # a rollback leaves neither
 
 # The worker process, with its own connection:
 registry = SpinJobs::Registry.new.register("confirm", ConfirmHandler.new)
-SpinJobs::Worker.new(SpinJobs::Queue.new(worker_db), registry).run   # until SIGTERM
+SpinJobs::Worker.new(SpinJobs::Queue.new(worker_db), registry).run   # until SIGTERM or Ctrl-C
 ```
 
 `db` is a `Spinoff.sqlite` connection, or a `Spinoff.postgres` one with spin-off 0.12.0 or later.

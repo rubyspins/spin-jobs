@@ -15,7 +15,7 @@ concurrency:
 permissions:
   contents: read
 env:
-  SPINEL_REV: 7783a8c658624987a17529aa9d43abe7e44e7f15
+  SPINEL_REV: d0ddee02acedd7c8eaea8c92972eb08f9f7025d0
   SPINOFF_FLOOR: v0.9.0 # the oldest the gemspec allows
   SPINOFF_REF: v0.14.0
   ROAD_REF: v0.14.0

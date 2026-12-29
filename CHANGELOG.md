@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.3.4 (2026-12-29)
 
 - String literals are frozen in every file on CRuby too, as they always are on Spinel.
+- Ctrl-C stops a worker like SIGTERM: it finishes the job it is on. A second Ctrl-C quits at once.
+- Checked on rubyspins/spinel `d0ddee02ac`, the revision Road 0.17.1 pins.
 
 ## 0.3.3 (2026-12-28)
 
