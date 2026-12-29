@@ -37,8 +37,38 @@ class RejectHandler
   def perform(_job) = raise(SpinJobs::Permanent, "address does not exist")
 end
 
+def drop_tables
+  db = Spinoff.postgres(URL)
+  db.run("DROP TABLE IF EXISTS spin_jobs, spin_jobs_schema, bookings, work_log")
+  db.close
+end
+
+def install_when_told(start)
+  db = Spinoff.postgres(URL)
+  start.read(1)
+  SpinJobs.install(db)
+  db.close
+  exit!(0)
+end
+
+# Two processes boot at once on a database without the tables. How many of them succeed.
+def boot_two
+  drop_tables
+  start, told = IO.pipe
+  pids = Array.new(2) { fork { install_when_told(start) } }
+  sleep 0.05 # both connect first
+  told.write("gg")
+  told.close
+  pids.count { |pid| Process.wait2(pid)[1].success? }
+end
+
+drop_tables
+installed = 0
+20.times { installed += boot_two }
+check("installs at the same time", installed, 40)
+
+drop_tables
 db = Spinoff.postgres(URL)
-db.run("DROP TABLE IF EXISTS spin_jobs, spin_jobs_schema, bookings, work_log")
 db.run("CREATE TABLE bookings (id BIGSERIAL PRIMARY KEY, guest TEXT NOT NULL)")
 db.run("CREATE TABLE work_log (job_id BIGINT NOT NULL, worker TEXT NOT NULL)")
 2.times { SpinJobs.install(db) }

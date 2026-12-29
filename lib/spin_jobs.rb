@@ -59,6 +59,8 @@ module SpinJobs
   # schema than this code knows.
   def self.install(db)
     db.transaction(immediate: true) do
+      # On PostgreSQL two processes can both find the tables missing, and one of them then fails.
+      db.advisory_lock("spin_jobs.install") if db.dialect.name == "postgres"
       db.run(<<~SQL)
         CREATE TABLE IF NOT EXISTS spin_jobs_schema (version INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS spin_jobs (
