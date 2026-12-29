@@ -131,7 +131,7 @@ handlers, clocks and `on_event:` by theirs, since spin-off ships no signatures y
 
 ## Tested with
 
-CRuby 3.3, 3.4 and 4.0. Native CI runs on macOS 15 arm64 and Ubuntu 24.04 amd64
+CRuby 3.3, 3.4, 4.0 and 4.1. Native CI runs on macOS 15 arm64 and Ubuntu 24.04 amd64
 with the [pinned Spinel revision](.github/workflows/ci.yml), spin-off 0.9.0 and Spin Road 0.7.0.
 The queue also runs on PostgreSQL 16 there, with spin-off 0.12.0 (`bin/check_postgres`).
 
