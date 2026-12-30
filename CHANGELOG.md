@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.2 (unreleased)
+## 0.4.2 (2026-12-30)
 
 - PostgreSQL claims can read pending jobs and expired leases from the queue index in due order, avoiding a sort of the
   waiting backlog. No database migration is needed.
