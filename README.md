@@ -57,8 +57,9 @@ at most once, and downtime is made up with one job. It is tested on SQLite.
   retried request queues nothing new.
 - **The database is not locked while a handler runs.** A worker claims a job in a short
   transaction with a lease, runs the handler outside it, then finishes with the claim's
-  token. A stale token cannot finish or fail a job. Claiming looks up two index entries
-  (the next pending job, the next expired lease), so a long backlog doesn't slow it.
+  token. A stale token cannot finish or fail a job. SQLite and PostgreSQL can use
+  the queue index to find the next pending job or expired lease in due order without
+  sorting the backlog. PostgreSQL workers skip rows another worker has locked.
 - **A busy database does not stop the worker.** A busy claim is polled again. A busy
   write after the handler is retried for `settle_ms` (default 30 s), and the handler is
   never run again in place.
