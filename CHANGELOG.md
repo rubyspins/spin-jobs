@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.2 (unreleased)
+
+- PostgreSQL claims can read pending jobs and expired leases from the queue index in due order, avoiding a sort of the
+  waiting backlog. No database migration is needed.
+
 ## 0.4.1 (2026-12-30)
 
 - On PostgreSQL a new job wakes an idle worker at once (`LISTEN`/`NOTIFY`), instead of at its next check up to `poll_ms`

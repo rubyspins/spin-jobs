@@ -194,7 +194,7 @@ module SpinJobs
     INSERT_AND_NOTIFY = "WITH added AS (#{INSERT_ONE} RETURNING id) " \
                         "SELECT id, pg_notify('#{NOTIFY_CHANNEL}', '') FROM added"
     INSERT_BATCH = "#{INSERT_HEAD}#{Array.new(BATCH, INSERT_ROW).join(", ")}#{INSERT_TAIL}"
-    # The next due job's candidates: the earliest due pending job and the earliest running
+    # On SQLite, find the earliest due pending job and the earliest running
     # job whose lease expired, by (run_at, id). Each side is one LIMIT 1 seek on spin_jobs_due,
     # so claiming never sorts every due job; claim takes the earlier of the two rows.
     NEXT_DUE = "SELECT id, run_at FROM (SELECT id, run_at FROM spin_jobs WHERE state = 'pending' AND run_at <= ? " \
@@ -202,11 +202,45 @@ module SpinJobs
                "UNION ALL SELECT id, run_at FROM (SELECT id, run_at FROM spin_jobs WHERE state = 'running' AND lease_until <= ? " \
                "ORDER BY run_at, id LIMIT 1)"
 
-    # PostgreSQL has many writers at once, so workers there pass over a job another one is claiming.
-    CLAIM_SKIPPING = "UPDATE spin_jobs SET state = 'running', attempts = attempts + 1, lease_token = ?, lease_until = ?, updated_at = ? " \
-                     "WHERE id = (SELECT id FROM spin_jobs WHERE (state = 'pending' AND run_at <= ?) OR (state = 'running' AND lease_until <= ?) " \
-                     "ORDER BY run_at, id LIMIT 1 FOR UPDATE SKIP LOCKED) " \
-                     "RETURNING id, key, handler, payload, payload_version, attempts, correlation_id"
+    # Seek to one candidate per state before comparing them, so even a generic
+    # prepared plan can use the index order. Lock only the earlier candidate and
+    # recheck it by id. If it was locked or changed, seek past it and try again.
+    CLAIM_SKIPPING = <<~SQL
+      UPDATE spin_jobs
+      SET state = 'running', attempts = attempts + 1, lease_token = $1, lease_until = $2, updated_at = $3
+      WHERE id = (
+        WITH RECURSIVE claimable(run_at, id, locked_id) AS (
+          SELECT '-9223372036854775808'::bigint, NULL::bigint, NULL::bigint
+          UNION ALL
+          SELECT candidate.run_at, candidate.id, locked.id
+          FROM claimable AS previous
+          CROSS JOIN LATERAL (
+            (SELECT id, run_at FROM spin_jobs
+             WHERE state = 'pending' AND run_at <= $4
+               AND (run_at, id) >= (previous.run_at, COALESCE(previous.id, '-9223372036854775808'::bigint))
+               AND id IS DISTINCT FROM previous.id
+             ORDER BY run_at, id LIMIT 1)
+            UNION ALL
+            (SELECT id, run_at FROM spin_jobs
+             WHERE state = 'running' AND lease_until <= $5
+               AND (run_at, id) >= (previous.run_at, COALESCE(previous.id, '-9223372036854775808'::bigint))
+               AND id IS DISTINCT FROM previous.id
+             ORDER BY run_at, id LIMIT 1)
+            ORDER BY run_at, id LIMIT 1
+          ) AS candidate
+          LEFT JOIN LATERAL (
+            SELECT id FROM spin_jobs
+            WHERE id = candidate.id
+              AND ((state = 'pending' AND run_at <= $4) OR (state = 'running' AND lease_until <= $5))
+            FOR UPDATE SKIP LOCKED
+          ) AS locked ON true
+          WHERE previous.locked_id IS NULL
+        )
+        SELECT locked_id FROM claimable WHERE locked_id IS NOT NULL
+        LIMIT 1
+      )
+      RETURNING id, key, handler, payload, payload_version, attempts, correlation_id
+    SQL
 
     attr_reader :clock
 

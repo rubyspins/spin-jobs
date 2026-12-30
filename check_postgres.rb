@@ -161,6 +161,26 @@ again = jobs.claim(500)
 check("taken over", "#{again.key} attempt #{again.attempt}", "lost attempt 2")
 check("the late finish is refused", "#{jobs.finish(dead)} #{jobs.finish(again)}", "false true")
 
+# Hold the first claim open while a second connection claims across both states.
+jobs.enqueue("expired-tie", "log", "x", run_at_ms: START)
+jobs.claim(100)
+jobs.enqueue("pending-first", "log", "x", run_at_ms: START - 1)
+jobs.enqueue("pending-tie", "log", "x", run_at_ms: START)
+clock.advance(100)
+other = Spinoff.postgres(URL)
+rival = SpinJobs::Queue.new(other, clock)
+db.transaction do
+  first = jobs.claim(500)
+  second = rival.claim(500)
+  third = rival.claim(500)
+  check("mixed claims by run_at, then id", "#{first&.key},#{second&.key},#{third&.key}", "pending-first,expired-tie,pending-tie")
+  check("neither worker can claim a leased or locked job", rival.claim(500).nil?, true)
+  jobs.finish(first) unless first.nil?
+  rival.finish(second) unless second.nil?
+  rival.finish(third) unless third.nil?
+end
+other.close
+
 jobs.enqueue_many("log", Array.new(12) { |i| "drain-#{i}" }, Array.new(12, "x"))
 check("drain stops at its limit, then when idle", "#{worker.drain(10)} #{worker.drain(10)}", "10 2")
 
@@ -215,6 +235,20 @@ quiet.enqueue("unannounced", "log", "x")
 took = time_ms { check("a job from before it listened", jobs.wait_for_work(5000, never), true) }
 check("is found soon", took < 1000, true)
 check("and runs", worker.work_once, :done)
+
+jobs.enqueue_many("log", Array.new(10_000) { |i| "plan-#{i}" }, Array.new(10_000, "x"))
+db.write("UPDATE spin_jobs SET state = 'running', lease_until = ? WHERE state = 'pending' AND id % 2 = 0", [START])
+db.run("ANALYZE spin_jobs")
+db.run("SET plan_cache_mode = force_generic_plan")
+db.run("PREPARE spin_jobs_claim AS #{SpinJobs::Queue::CLAIM_SKIPPING}")
+seeks = 0
+sorts = 0
+db.each_values("EXPLAIN EXECUTE spin_jobs_claim ('plan', #{START + 1500}, #{START + 1000}, #{START + 1000}, #{START + 1000})", []) do |r|
+  line = r[0].to_s
+  seeks += 1 if line.include?("Scan using spin_jobs_due")
+  sorts += 1 if line.include?("Sort  (")
+end
+check("generic claim plan uses two index scans without a sort", "seeks=#{seeks} sorts=#{sorts}", "seeks=2 sorts=0")
 
 db.run("DROP TABLE spin_jobs, spin_jobs_schema, bookings, work_log")
 db.close
