@@ -343,17 +343,25 @@ def ctrl_c(times)
   db.close
   started_r, started_w = IO.pipe
   go_r, go_w = IO.pipe
-  pid = fork { run_until_stopped(path, started_w, go_r) }
+  pid = fork do
+    go_w.close
+    run_until_stopped(path, started_w, go_r)
+  end
   started_w.close
   go_r.close
   started_r.read(1)
-  times.times do
+  Process.kill("INT", pid)
+  sleep 0.2
+  # Two signals merge into one if the worker did not run in between, so Ctrl-C again until it quits.
+  tries = 0
+  while times == 2 && tries < 50 && Process.wait2(pid, Process::WNOHANG).nil?
     Process.kill("INT", pid)
     sleep 0.2
+    tries += 1
   end
   go_w.write("g") if times == 1
   go_w.close
-  Process.wait(pid)
+  Process.wait(pid) if times == 1 || tries == 50
   started_r.close
   db = connect(path)
   counts = SpinJobs::Queue.new(db, SpinJobs::ManualClock.new(START)).counts
