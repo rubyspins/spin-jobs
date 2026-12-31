@@ -1,5 +1,3 @@
-# frozen_string_literal: true
-
 # SpinJobs: durable jobs in the app's own SQLite or PostgreSQL database, through spin-off.
 # Runs on CRuby and as a Spinel native binary.
 #

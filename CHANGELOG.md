@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.3 (2026-12-31)
+
+- The gem's files have no `# frozen_string_literal: true`: run Ruby with `--enable-frozen-string-literal` to freeze string literals, as Spinel does.
+
 ## 0.4.2 (2026-12-30)
 
 - PostgreSQL claims can read pending jobs and expired leases from the queue index in due order, avoiding a sort of the
