@@ -18,10 +18,10 @@ concurrency:
 permissions:
   contents: read
 env:
-  SPINEL_REV: d0ddee02acedd7c8eaea8c92972eb08f9f7025d0
+  SPINEL_REV: 05ddecd7601d3a8b3b90a15c12aaad872901b725
   SPINOFF_FLOOR: v0.9.0 # the oldest the gemspec allows
-  SPINOFF_REF: v0.14.0
-  ROAD_REF: v0.14.0
+  SPINOFF_REF: v0.17.2
+  ROAD_REF: v0.20.0
 jobs:
   lint:
     if: github.event_name != 'schedule'

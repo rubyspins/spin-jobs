@@ -188,6 +188,113 @@ def stale_tokens
   db.close
 end
 
+# Works for three leases and says so in between. Another worker looks each time.
+class LongHandler
+  attr_reader :seen
+
+  def initialize(clock, rival, renew)
+    @clock = clock
+    @rival = rival
+    @renew = renew
+    @seen = []
+  end
+
+  def perform(job)
+    3.times do
+      @clock.advance(900)
+      held = @renew ? job.keep_alive : true
+      @seen << "#{held ? "held" : "lost"}/#{@rival.claim(1000).nil? ? "not taken" : "taken"}"
+    end
+  end
+end
+
+def keep_alive
+  path = fresh("keep-alive")
+  db = setup(path)
+  other = connect(path)
+  clock = SpinJobs::ManualClock.new(START)
+  q = SpinJobs::Queue.new(db, clock)
+  rival = SpinJobs::Queue.new(other, clock)
+  [true, false].each do |renew|
+    handler = LongHandler.new(clock, rival, renew)
+    q.enqueue("long-#{renew}", "long", "")
+    outcome = SpinJobs::Worker.new(q, SpinJobs::Registry.new.register("long", handler), lease_ms: 1000).work_once
+    check "a handler of three leases, keep_alive #{renew}", "#{handler.seen.join(", ")}: #{outcome}",
+      renew ? "held/not taken, held/not taken, held/not taken: done" : "held/not taken, held/taken, held/not taken: stale"
+  end
+
+  clock.advance(10_000)
+  q.claim(1000) # the one that was taken above
+  q.enqueue("slow", "long", "")
+  lost = q.claim(1000)
+  clock.advance(1000)
+  check "a lease that ran out is extended while nobody took the job", lost.keep_alive, true
+  clock.advance(1000)
+  rival.claim(1000)
+  second = rival.claim(1000)
+  check "the job is taken over", second.nil? ? "no" : second.key, "slow"
+  check "a lost claim is not extended", lost.keep_alive, false
+  check "the new one is", second.nil? ? false : second.keep_alive, true
+  check "nor is a finished one", "#{rival.finish(second)} #{second.keep_alive}", "true false" unless second.nil?
+  check "a job made for a test", SpinJobs::Job.new(1, "k", "h", "", 1, 1, "t").keep_alive, true
+  other.close
+  db.close
+  keep_alive_while_busy(path, clock)
+end
+
+def keep_alive_while_busy(path, clock)
+  db = Spinoff.sqlite(path, busy_timeout: 10)
+  q = SpinJobs::Queue.new(db, clock)
+  q.enqueue("busy", "long", "", run_at_ms: 0)
+  job = q.claim(1000)
+  holder = connect(path)
+  holder.run("BEGIN IMMEDIATE")
+  clock.advance(999)
+  check "a busy database, with time left", job.keep_alive, true
+  clock.advance(1)
+  answer = begin
+    job.keep_alive.to_s
+  rescue Spinoff::DatabaseBusy
+    "busy"
+  end
+  check "a busy database, and the lease ran out", answer, "busy"
+  holder.run("COMMIT")
+  check "no longer busy", "#{job.keep_alive} #{q.finish(job)}", "true true"
+  holder.close
+  db.close
+end
+
+def pages
+  db = setup(fresh("pages"))
+  q = SpinJobs::Queue.new(db, SpinJobs::ManualClock.new(START))
+  # Due times repeat, and do not follow the ids.
+  7.times { |i| q.enqueue("page-#{i}", "log", "", run_at_ms: START - ((i % 3) * 10)) }
+  q.enqueue("before-1970", "log", "", run_at_ms: -5)
+  seen = []
+  sizes = []
+  after = nil
+  loop do
+    page = q.list("pending", 3, after:)
+    break if page.empty?
+
+    sizes << page.length
+    page.each { |info| seen << info.key }
+    after = page[-1].cursor
+  end
+  check "pages", sizes.join(","), "3,3,2"
+  check "each job once, in the order of one list", seen.join(","), q.list("pending", 100).map(&:key).join(",")
+  check "a cursor", q.list("pending", 1)[0].cursor, "-5.8"
+  ["", "1", "1.2.3", "1.x", "1.1\n", "9999999999999999999.1", "0 OR 1=1.1"].each do |wrong|
+    answer = begin
+      q.list("pending", 3, after: wrong).length.to_s
+    rescue ArgumentError => e
+      e.message
+    end
+    check "after: #{wrong.inspect}", answer, "not a cursor of SpinJobs"
+  end
+  db.close
+end
+
 # A worker process dies with a job claimed: after its lease the job is claimed again.
 def process_exit
   path = fresh("exit")
@@ -833,6 +940,8 @@ end
 schema_and_enqueue
 dormant_and_retries
 stale_tokens
+keep_alive
+pages
 process_exit
 killed_mid_handler
 ctrl_c_stops_like_term

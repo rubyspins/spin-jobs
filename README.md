@@ -42,6 +42,19 @@ attempt, which runs again after a backoff (1 s, 2 s, 4 s … up to 5 min), up to
 `max_attempts` (default 5). Raise `SpinJobs::Permanent` to fail the job at once, or
 `SpinJobs::RetryLater.new(message, delay_ms)` to wait at least `delay_ms`.
 
+A handler that can take longer than `lease_ms` says now and then that it is still at work:
+
+```ruby
+def perform(job)
+  rows.each_slice(500) do |slice|
+    return unless job.keep_alive   # another worker has the job now: leave it to that one
+    import(slice)
+  end
+end
+```
+
+Each call keeps the job for another `lease_ms`. Call it outside a transaction.
+
 [`examples/plain.rb`](examples/plain.rb) is a complete script.
 [`examples/shop.rb`](examples/shop.rb) is a booking app and its worker in one binary,
 with operator commands on [Spin Road](https://github.com/rubyspins/spin-road)'s CLI.
@@ -64,15 +77,15 @@ at most once, and downtime is made up with one job. It is tested on SQLite.
   write after the handler is retried for `settle_ms` (default 30 s), and the handler is
   never run again in place.
 - **Delivery is at least once.** A handler runs again if its worker died before
-  finishing, or if it ran longer than `lease_ms` (default 60 s). Make handlers
-  idempotent, and set `lease_ms` well above the slowest one.
+  finishing, or if it went longer than `lease_ms` (default 60 s) without `job.keep_alive`.
+  Make handlers idempotent, and set `lease_ms` well above the longest time between two calls.
 - **Operators don't see private data by default.** `list` and `info` redact payloads and
   show only the class of a handler's exception. `reveal: true` shows both.
 
 ## Limits
 
 - One job at a time per worker process. Run more processes for more throughput.
-- No heartbeat: a handler that overruns its lease is not interrupted and may run twice.
+- Leases are extended only when a handler asks. One that overruns its lease is not interrupted and may run twice.
 - A key stays unique until `prune_done` deletes its done job. After that the same key
   can be enqueued again.
 - SpinJobs supports SQLite and PostgreSQL. Priorities, cron and threaded workers are outside its scope.
@@ -80,7 +93,8 @@ at most once, and downtime is made up with one job. It is tested on SQLite.
 ## Operating
 
 `Queue#counts`, `#list(state)`, `#info(id)`, `#retry_failed(id)`, `#dismiss(id, note)`
-and `#prune_done(older_than_ms)`. With Road, `require "spin_jobs/road_cli"` and
+and `#prune_done(older_than_ms)`. `list` answers 50 jobs: for the next ones, pass the last one's
+`cursor`, as in `list("failed", after: jobs.last.cursor)`. It is safe in a URL. With Road, `require "spin_jobs/road_cli"` and
 `SpinJobs::RoadCLI.register(cli, connector, registry)` add `jobs work`, `once`, `counts`,
 `list`, `show`, `retry` and `dismiss`.
 
@@ -135,14 +149,13 @@ only at run time, so convert it first (`.to_i`). `Queue#counts` is typed as a Ha
 untyped keys and values, the form Spinel builds for it.
 
 The database is typed by the methods SpinJobs calls on it (`SpinJobs::_Database`), and
-handlers, clocks and `on_event:` by theirs, since spin-off ships no signatures yet. Keep
+handlers, clocks and `on_event:` by theirs, so a connection of your own kind works too. Keep
 `sig/` in step with the code: a wrong signature is a wrong native program.
 
 ## Tested with
 
-CRuby 3.4, 4.0 and 4.1. Native CI runs on macOS 15 arm64 and Ubuntu 24.04 amd64
-with the [pinned Spinel revision](.github/workflows/ci.yml), spin-off 0.9.0 and Spin Road 0.7.0.
-The queue also runs on PostgreSQL 16 there, with spin-off 0.12.0 (`bin/check_postgres`).
+CRuby 3.4, 4.0 and 4.1, and native builds on macOS arm64 and Ubuntu 24.04 amd64, on SQLite and on
+PostgreSQL 16 (`bin/check_postgres`). [CI](.github/workflows/ci.yml) names the revisions of Spinel, spin-off and Road.
 
 ```sh
 SPINEL_ROOT=… SPINOFF_SRC=… ROAD_SRC=… bin/verify
