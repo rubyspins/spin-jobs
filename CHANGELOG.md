@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `job.keep_alive` lets a handler work longer than `lease_ms`: it keeps the job for another `lease_ms`, and answers false when another
+  worker has taken it. `Queue#keep_alive(job, lease_ms)` is the same for your own worker.
+- `Queue#list` has pages: `list(state, after: cursor)`, with the `cursor` of the last job you have.
+- No database migration is needed.
+
 ## 0.4.3 (2026-12-31)
 
 - The gem's files have no `# frozen_string_literal: true`: run Ruby with `--enable-frozen-string-literal` to freeze string literals, as Spinel does.

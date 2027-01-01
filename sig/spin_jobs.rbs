@@ -93,7 +93,11 @@ module SpinJobs
     attr_reader attempt_id: String
 
     def initialize: (Integer id, String key, String handler, String payload, Integer version, Integer attempt,
-                     String token, ?String? correlation_id) -> void
+                     String token, ?String? correlation_id, ?Queue? queue, ?Integer lease_ms,
+                     ?Integer lease_until) -> void
+
+    # False when another worker has taken the job.
+    def keep_alive: () -> bool
   end
 
   # A job as an operator sees it, its payload redacted unless revealed.
@@ -111,6 +115,9 @@ module SpinJobs
 
     # row is a Queue::INFO_COLUMNS row.
     def initialize: (Array[untyped] row, bool reveal) -> void
+
+    # Where the next page of Queue#list starts.
+    def cursor: () -> String
     def to_s: () -> String
   end
 
@@ -119,6 +126,7 @@ module SpinJobs
     INFO_COLUMNS: String
     NEXT_DUE: String
     BATCH: Integer
+    CURSOR: Regexp
     INSERT_HEAD: String
     INSERT_ROW: String
     INSERT_TAIL: String
@@ -151,6 +159,9 @@ module SpinJobs
     # false when the claim is no longer this one's.
     def finish: (Job job) -> bool
 
+    # false when the claim is no longer this one's.
+    def keep_alive: (Job job, Integer lease_ms) -> bool
+
     # The state written (PENDING or FAILED), or false when the claim is stale.
     def record_failure: (Job job, String message, ?permanent: bool, ?delay_ms: Integer, ?kind: String?) -> (String | false)
 
@@ -159,7 +170,7 @@ module SpinJobs
     def dismiss: (Integer id, String note) -> bool
 
     def info: (Integer id, ?reveal: bool) -> Info?
-    def list: (String state, ?Integer limit, ?reveal: bool) -> Array[Info]
+    def list: (String state, ?Integer limit, ?reveal: bool, ?after: String?) -> Array[Info]
 
     # Job counts by state (String => Integer), every state listed. Declared with untyped
     # keys and values, the Hash form Spinel builds for it, since the counts arrive through

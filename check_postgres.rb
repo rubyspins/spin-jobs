@@ -161,6 +161,25 @@ again = jobs.claim(500)
 check("taken over", "#{again.key} attempt #{again.attempt}", "lost attempt 2")
 check("the late finish is refused", "#{jobs.finish(dead)} #{jobs.finish(again)}", "false true")
 
+# A long handler extends its lease, and can't once another worker has the job.
+jobs.enqueue("long", "log", "x")
+long = jobs.claim(500)
+clock.advance(400)
+check("extended", long.keep_alive, true)
+clock.advance(400)
+check("so it is not taken", jobs.claim(500).nil?, true)
+clock.advance(101)
+taken = jobs.claim(500)
+check("taken over after that", "#{taken.key} #{long.keep_alive} #{taken.keep_alive} #{jobs.finish(taken)}", "long false true true")
+
+# Pages, with due times that repeat.
+6.times { |i| jobs.enqueue("page-#{i}", "log", "x", run_at_ms: START + 9_000_000 + (i % 2)) }
+all = jobs.list("pending", 100).map(&:key)
+paged = jobs.list("pending", 4)
+paged += jobs.list("pending", 4, after: paged.last.cursor)
+check("two pages are the list", paged.map(&:key).join(","), all.join(","))
+db.run("DELETE FROM spin_jobs WHERE key LIKE 'page-%'")
+
 # Hold the first claim open while a second connection claims across both states.
 jobs.enqueue("expired-tie", "log", "x", run_at_ms: START)
 jobs.claim(100)

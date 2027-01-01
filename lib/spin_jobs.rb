@@ -136,7 +136,8 @@ module SpinJobs
   class Job
     attr_reader :id, :key, :handler, :payload, :version, :attempt, :token, :correlation_id, :attempt_id
 
-    def initialize(id, key, handler, payload, version, attempt, token, correlation_id = nil)
+    # queue, lease_ms and lease_until: the claim that keep_alive extends.
+    def initialize(id, key, handler, payload, version, attempt, token, correlation_id = nil, queue = nil, lease_ms = 0, lease_until = 0)
       @id = id
       @key = key
       @handler = handler
@@ -146,6 +147,30 @@ module SpinJobs
       @token = token
       @correlation_id = correlation_id
       @attempt_id = "#{id}:#{attempt}"
+      @queue = queue
+      @lease_ms = lease_ms
+      @lease_until = lease_until
+    end
+
+    # Call it now and then in a handler that can take longer than the worker's lease_ms: the job
+    # stays this worker's for another lease_ms from now. False when another worker has taken it:
+    # stop then, for the job runs again there. True for a job that no queue claimed, as in a test.
+    # While the database is busy the lease stays as it is, and Spinoff::DatabaseBusy is raised
+    # only when it has run out. Call it outside a transaction, or it counts once that commits.
+    def keep_alive
+      queue = @queue
+      return true if queue.nil?
+
+      now = queue.clock.now_ms
+      begin
+        held = queue.keep_alive(self, @lease_ms)
+        @lease_until = now + @lease_ms if held
+        held
+      rescue Spinoff::DatabaseBusy
+        raise if now >= @lease_until
+
+        true
+      end
     end
   end
 
@@ -171,6 +196,9 @@ module SpinJobs
       @correlation_id = row[10]
     end
 
+    # Where the next page starts: list(state, after: cursor). Safe in a URL.
+    def cursor = "#{@run_at}.#{@id}"
+
     def to_s
       base = "##{@id} #{@key} #{@handler} #{@state} attempts=#{@attempts}/#{@max_attempts} " \
              "run_at=#{@run_at} error=#{@last_error.nil? ? "-" : @last_error} payload=#{@payload}"
@@ -182,6 +210,7 @@ module SpinJobs
   # enqueue inside the app's transaction to commit both together.
   class Queue
     INFO_COLUMNS = "id, key, handler, state, attempts, max_attempts, run_at, last_error, payload, last_error_kind, correlation_id"
+    CURSOR = /\A-?\d{1,18}\.\d{1,18}\z/
     # Rows per INSERT statement in enqueue_many.
     BATCH = 32
     INSERT_HEAD = "INSERT INTO spin_jobs (key, handler, payload, payload_version, state, run_at, max_attempts, " \
@@ -334,7 +363,7 @@ module SpinJobs
         )
         if @postgres
           @db.each_values(CLAIM_SKIPPING, [token, now + lease_ms, now, now, now]) do |r|
-            job = Job.new(r[0].to_i, r[1], r[2], r[3], r[4].to_i, r[5].to_i, token, r[6])
+            job = Job.new(r[0].to_i, r[1], r[2], r[3], r[4].to_i, r[5].to_i, token, r[6], self, lease_ms, now + lease_ms)
           end
           next
         end
@@ -354,7 +383,7 @@ module SpinJobs
             [token, now + lease_ms, now, id]
           )
           @db.each_values("SELECT id, key, handler, payload, payload_version, attempts, correlation_id FROM spin_jobs WHERE id = ?", [id]) do |r|
-            job = Job.new(r[0].to_i, r[1], r[2], r[3], r[4].to_i, r[5].to_i, token, r[6])
+            job = Job.new(r[0].to_i, r[1], r[2], r[3], r[4].to_i, r[5].to_i, token, r[6], self, lease_ms, now + lease_ms)
           end
         end
       end
@@ -369,6 +398,16 @@ module SpinJobs
         "last_error_kind = NULL, updated_at = ? " \
         "WHERE id = ? AND state = 'running' AND lease_token = ?",
         [@clock.now_ms, job.id, job.token]
+      ) == 1
+    end
+
+    # Extends a claim: its lease runs out lease_ms from now. False when the claim is no longer
+    # this one's. A handler calls Job#keep_alive, which also copes with a busy database.
+    def keep_alive(job, lease_ms)
+      now = @clock.now_ms
+      @db.write(
+        "UPDATE spin_jobs SET lease_until = ?, updated_at = ? WHERE id = ? AND state = 'running' AND lease_token = ?",
+        [now + lease_ms, now, job.id, job.token]
       ) == 1
     end
 
@@ -428,11 +467,22 @@ module SpinJobs
       found
     end
 
-    # Jobs in state, oldest due first, at most limit.
-    def list(state, limit = 50, reveal: false)
+    # Jobs in state, oldest due first, at most limit. after: the cursor of the last job on the
+    # page before. Any other text raises ArgumentError.
+    def list(state, limit = 50, reveal: false, after: nil)
       found = []
-      @db.each_values("SELECT #{INFO_COLUMNS} FROM spin_jobs WHERE state = ? ORDER BY run_at, id LIMIT ?",
-        [state, limit]) { |r| found << Info.new(r, reveal) }
+      where = "state = ?"
+      binds = [state]
+      unless after.nil?
+        raise ArgumentError, "not a cursor of SpinJobs" unless after.match?(CURSOR)
+
+        run_at, id = after.split(".")
+        where = "state = ? AND (run_at, id) > (?, ?)"
+        binds = [state, run_at.to_i, id.to_i]
+      end
+      @db.each_values("SELECT #{INFO_COLUMNS} FROM spin_jobs WHERE #{where} ORDER BY run_at, id LIMIT ?", binds + [limit]) do |r|
+        found << Info.new(r, reveal)
+      end
       found
     end
 
